@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WSE 算子编程模型 · local DRAM 研讨</title>
+<style>
+:root{
+  --bg:#f6f8fc; --card:#ffffff; --tint:#eef3f9; --tealbg:#e4f3ef; --ambbg:#fbf1df; --coralbg:#fbeae6;
+  --ink:#14233b; --ink2:#2a3f61; --mut:#5d6f8c; --faint:#8497b0;
+  --teal:#0e8c7c; --teald:#0a6357; --amber:#b5710c; --coral:#c0432f; --slate:#41557a;
+  --line:#dbe3ef; --line2:#e9eef6;
+  --code:#10203a; --codeink:#e8eef8; --codemut:#7d93b4;
+  --sans:-apple-system,"PingFang SC","Microsoft YaHei","Hiragino Sans GB","Source Han Sans SC","Noto Sans CJK SC",system-ui,sans-serif;
+  --mono:"SF Mono","JetBrains Mono","Cascadia Code",Consolas,"Source Code Pro",monospace;
+  --sh-sm:0 1px 2px rgba(20,35,59,.05),0 1px 1px rgba(20,35,59,.04);
+  --sh:0 2px 6px rgba(20,35,59,.05),0 14px 34px rgba(20,35,59,.07);
+  --maxw:912px;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:30px;-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
+  font-size:17px;line-height:1.72;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
+  print-color-adjust:exact;-webkit-print-color-adjust:exact;}
+.progress{position:fixed;top:0;left:0;height:3px;width:0;z-index:50;
+  background:linear-gradient(90deg,var(--teal),#1bb39c);box-shadow:0 0 8px rgba(14,140,124,.5)}
+a{color:var(--teal);text-decoration:none}
+
+/* ---------- layout ---------- */
+main{max-width:var(--maxw);margin:0 auto;padding:0 28px 120px}
+section{padding-top:62px;scroll-margin-top:24px}
+.wide{max-width:1060px;margin-left:calc((var(--maxw) - 1060px)/2);margin-right:calc((var(--maxw) - 1060px)/2)}
+@media(max-width:1080px){.wide{max-width:100%;margin-left:0;margin-right:0}}
+
+/* ---------- hero ---------- */
+.hero{background:
+   radial-gradient(900px 420px at 82% -8%,rgba(27,179,156,.20),transparent 60%),
+   radial-gradient(700px 380px at 6% 110%,rgba(181,113,12,.14),transparent 55%),
+   linear-gradient(140deg,#0d1c33 0%,#14233b 52%,#172a48 100%);
+  color:#eaf1fb;padding:108px 0 78px;position:relative;overflow:hidden}
+.hero::after{content:"";position:absolute;inset:0;opacity:.5;pointer-events:none;
+  background-image:radial-gradient(rgba(255,255,255,.10) 1px,transparent 1.4px);
+  background-size:30px 30px;-webkit-mask-image:linear-gradient(180deg,transparent,#000 35%,transparent 92%)}
+.hero-in{max-width:var(--maxw);margin:0 auto;padding:0 28px;position:relative;z-index:1}
+.eyebrow{font-size:13.5px;letter-spacing:.22em;color:#5ad6c2;font-weight:700;text-transform:uppercase;margin-bottom:20px}
+.hero h1{font-size:50px;line-height:1.1;margin:0 0 22px;font-weight:800;letter-spacing:-.5px;color:#fff}
+.hero h1 .m{color:#46d8c2}
+.hero h1 .r{color:#f0b35a}
+.hero .lede{font-size:18.5px;color:#aebfd8;max-width:660px;margin:0 0 38px;line-height:1.6}
+.chips{display:flex;flex-wrap:wrap;gap:10px}
+.chip-part{display:inline-flex;align-items:center;gap:9px;padding:9px 16px 9px 13px;border-radius:11px;
+  background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.12);backdrop-filter:blur(4px);font-size:14px}
+.chip-part b{font-weight:700;color:#fff}.chip-part span{color:#93a7c6;font-size:12.5px}
+.chip-part i{width:8px;height:8px;border-radius:50%;font-style:normal}
+.meta-foot{margin-top:40px;font-size:12.5px;color:#6f86a8;letter-spacing:.04em}
+
+/* ---------- section headers ---------- */
+.shead{margin:0 0 26px}
+.kick{display:inline-flex;align-items:center;gap:9px;font-size:13px;font-weight:800;letter-spacing:.13em;
+  text-transform:uppercase;color:var(--teal);margin-bottom:12px}
+.kick .sq{width:13px;height:13px;border-radius:3px;background:var(--teal)}
+.kick.amber{color:var(--amber)}.kick.amber .sq{background:var(--amber)}
+.kick.coral{color:var(--coral)}.kick.coral .sq{background:var(--coral)}
+h2{font-size:33px;line-height:1.2;margin:0;font-weight:800;letter-spacing:-.3px;color:var(--ink)}
+h3{font-size:21px;margin:38px 0 12px;font-weight:750;color:var(--ink2);letter-spacing:-.2px}
+p{margin:15px 0}
+.lead{font-size:18.5px;color:var(--ink2);line-height:1.66}
+strong{font-weight:700;color:var(--ink)}
+code.k{font-family:var(--mono);font-size:.9em;background:var(--tint);color:var(--teald);
+  padding:2px 6px;border-radius:5px;border:1px solid var(--line)}
+.hl-t{color:var(--teald);font-weight:700}.hl-a{color:var(--amber);font-weight:700}.hl-c{color:var(--coral);font-weight:700}
+
+/* ---------- callouts ---------- */
+.note{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--teal);
+  border-radius:11px;padding:17px 21px;margin:22px 0;box-shadow:var(--sh-sm)}
+.note.amber{border-left-color:var(--amber)}.note.coral{border-left-color:var(--coral)}.note.slate{border-left-color:var(--slate)}
+.note .nlab{font-weight:800;color:var(--teal);font-size:14.5px;margin-bottom:4px;display:block}
+.note.amber .nlab{color:var(--amber)}.note.coral .nlab{color:var(--coral)}
+.note p{margin:6px 0 0}
+
+.takeaway{display:flex;gap:16px;align-items:flex-start;margin:30px 0 6px;padding:20px 24px;
+  background:linear-gradient(98deg,var(--tealbg),#eaf5f2);border:1px solid #c7e6df;border-radius:13px}
+.takeaway.amber{background:linear-gradient(98deg,var(--ambbg),#fbf3e3);border-color:#ecd9b2}
+.takeaway .th{font-size:30px;line-height:1;color:var(--teal);font-weight:800;flex:none;margin-top:-2px}
+.takeaway.amber .th{color:var(--amber)}
+.takeaway div{font-size:16.5px;color:var(--ink);font-weight:600;line-height:1.6}
+
+ul.clean{list-style:none;padding:0;margin:20px 0}
+ul.clean>li{position:relative;padding:9px 0 9px 30px;border-top:1px solid var(--line2);line-height:1.6}
+ul.clean>li:first-child{border-top:none}
+ul.clean>li::before{content:"";position:absolute;left:6px;top:18px;width:7px;height:7px;border-radius:2px;
+  background:var(--teal);transform:rotate(45deg)}
+ul.clean>li.a::before{background:var(--amber)}ul.clean>li.c::before{background:var(--coral)}
+
+/* ---------- tables ---------- */
+.tbl{margin:24px 0;border:1px solid var(--line);border-radius:13px;overflow:hidden;box-shadow:var(--sh-sm);background:var(--card)}
+table{width:100%;border-collapse:collapse;font-size:14.5px}
+thead th{background:var(--ink);color:#eef4fc;font-weight:700;text-align:left;padding:12px 16px;font-size:14px;letter-spacing:.01em}
+thead th.teal{background:var(--teald)}thead th.amber{background:#9a610b}
+tbody td{padding:11px 16px;border-top:1px solid var(--line2);vertical-align:top;line-height:1.5}
+tbody tr:nth-child(even){background:var(--tint)}
+tbody td:first-child{font-weight:700;color:var(--ink2);white-space:nowrap}
+.tcap{font-size:13px;color:var(--mut);margin:8px 2px 0}
+
+/* ---------- code ---------- */
+.code{background:var(--code);border-radius:13px;margin:22px 0;box-shadow:var(--sh);overflow:hidden}
+.code .cbar{display:flex;align-items:center;gap:8px;padding:9px 16px;background:rgba(255,255,255,.04);border-bottom:1px solid rgba(255,255,255,.07)}
+.code .cbar .dot{width:11px;height:11px;border-radius:50%}
+.code .cbar .lab{margin-left:8px;font-family:var(--mono);font-size:12px;color:var(--codemut);letter-spacing:.04em}
+.code pre{margin:0;padding:16px 20px;overflow-x:auto;font-family:var(--mono);font-size:13px;line-height:1.62;color:var(--codeink)}
+.cm{color:var(--codemut)}.kw{color:#5ad6c2}.st{color:#f0b35a}.cstar{color:#ff9a76;font-weight:700}.cv{color:#9ec5ff}
+
+/* ---------- diagram shell ---------- */
+.diagram{background:var(--card);border:1px solid var(--line);border-radius:15px;padding:22px 24px 18px;margin:24px 0;box-shadow:var(--sh)}
+.dia-head{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin-bottom:18px}
+.tag{font-weight:800;font-size:14px;padding:5px 12px;border-radius:8px}
+.tag-teal{background:var(--tealbg);color:var(--teald)}.tag-amber{background:var(--ambbg);color:var(--amber)}
+.dia-sub{color:var(--mut);font-size:14px}
+.dia-cap{margin-top:16px;font-size:14.5px;font-weight:800;font-style:italic;letter-spacing:.01em}
+.dia-cap-teal{color:var(--teald)}.dia-cap-amber{color:var(--amber)}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12.5px;color:var(--mut);margin-top:14px}
+.legend b{font-weight:700}
+.legend i{font-style:normal;display:inline-block;width:11px;height:11px;border-radius:3px;margin-right:5px;vertical-align:-1px}
+
+/* ---------- A gantt ---------- */
+.gantt{display:flex;flex-direction:column;gap:9px;margin:6px 0 4px}
+.g-row{display:grid;grid-template-columns:34px 1fr;align-items:center;gap:10px}
+.g-lab{font-family:var(--mono);font-weight:700;font-size:14px;color:var(--ink2)}
+.track{white-space:nowrap;display:flex;align-items:center;gap:8px}
+.bar{height:25px;border-radius:6px;background:linear-gradient(90deg,#10977f,#13b297);flex:none;
+  box-shadow:0 1px 2px rgba(10,99,87,.25);display:flex;align-items:center;padding-left:11px;color:#eafff9;font-size:11.5px;font-weight:600;overflow:hidden}
+.t-mark{color:var(--amber);font-weight:800;font-size:13px;flex:none}
+.t-wait{color:var(--faint);font-size:11.5px;flex:none}
+.t-merge{color:var(--amber);font-weight:700;font-size:11.5px;flex:none}
+.t-box{background:var(--amber);color:#fff;font-weight:700;font-size:11.5px;padding:4px 10px;border-radius:6px;flex:none;box-shadow:0 1px 2px rgba(140,80,0,.3)}
+.g-note{margin:13px 0 14px;font-size:13px;color:var(--coral);font-weight:600;line-height:1.5}
+.dram-lane{display:flex;align-items:stretch;border:1px solid var(--line);border-radius:8px;overflow:hidden;background:var(--tint)}
+.dl-lab{background:#dde6f3;color:var(--slate);font-weight:700;font-size:11.5px;padding:8px 12px;display:flex;align-items:center;flex:none;border-right:1px solid var(--line)}
+.dl-body{padding:8px 14px;font-size:12.5px;color:var(--ink2);display:flex;align-items:center;letter-spacing:.06em}
+
+/* ---------- B staircase ---------- */
+.stair{display:grid;grid-template-columns:96px repeat(6,1fr);grid-auto-rows:42px;gap:9px;margin:8px 0 4px;align-items:center}
+.s-axis{text-align:center;font-family:var(--mono);font-size:12.5px;color:var(--faint);font-weight:600}
+.s-lab{font-family:var(--mono);font-size:13px;font-weight:700;display:flex;align-items:center}
+.s-lab.amber{color:var(--amber)}.s-lab.slate{color:var(--slate)}.s-lab.teal{color:var(--teald)}
+.chip{height:34px;border-radius:8px;display:flex;align-items:center;justify-content:center;font-family:var(--mono);
+  font-weight:700;font-size:14px;position:relative;z-index:2;border:1px solid}
+.c-amber{background:var(--ambbg);border-color:#e3b771;color:var(--amber)}
+.c-slate{background:#e7edf6;border-color:#bfccdf;color:var(--slate)}
+.c-teal{background:var(--tealbg);border-color:#8fd3c6;color:var(--teald)}
+.s-hl{z-index:1;border:1.6px dashed var(--coral);background:rgba(192,67,47,.07);border-radius:9px;margin:-3px}
+.s-cap{margin-top:14px;display:flex;flex-direction:column;gap:5px}
+.s-cap .hot{color:var(--coral);font-weight:700;font-size:13.5px}
+.s-cap .sap{color:var(--ink2);font-size:13px}
+
+/* ---------- toc ---------- */
+.toc{position:fixed;top:50%;right:26px;transform:translateY(-50%);z-index:40;
+  background:rgba(255,255,255,.82);backdrop-filter:blur(8px);border:1px solid var(--line);
+  border-radius:13px;padding:13px 15px;box-shadow:var(--sh);max-width:210px}
+.toc .tt{font-size:11px;font-weight:800;letter-spacing:.12em;color:var(--faint);text-transform:uppercase;margin-bottom:9px}
+.toc a{display:block;font-size:13px;color:var(--mut);padding:5px 0 5px 14px;border-left:2px solid var(--line);line-height:1.35}
+.toc a:hover{color:var(--ink2)}
+.toc a.on{color:var(--teal);border-left-color:var(--teal);font-weight:700}
+@media(max-width:1340px){.toc{display:none}}
+
+.foot{border-top:1px solid var(--line);margin-top:70px;padding-top:24px;color:var(--mut);font-size:13px;text-align:center}
+</style>
+</head>
+<body>
+<div class="progress" id="prog"></div>
+
+<nav class="toc" id="toc">
+  <div class="tt">目录</div>
+  <a href="#hero">封面</a>
+  <a href="#pos">定位 · 三芯片</a>
+  <a href="#thesis">核心思想</a>
+  <a href="#a">FFN · 策略 A</a>
+  <a href="#b">FFN · 策略 B</a>
+  <a href="#ab">A vs B 抉择</a>
+</nav>
+
+<!-- ===================== HERO ===================== -->
+<header class="hero" id="hero">
+  <div class="hero-in">
+    <div class="eyebrow">WSE 算子编程模型 · 技术研讨</div>
+    <h1>一切算子 = <span class="m">map</span> + <span class="r">reduction_state</span></h1>
+    <p class="lede">比 Groq 多一层 per-core local DRAM 的硬件基础,逼出"在 local memory 高效处理 reduction_state"这一核心难题 —— 性能则钉在 <b style="color:#cfe">S0 屋脊线</b>:让 DRAM→L1 的权重流打满,计算与核间通信都藏在它的影子里。</p>
+    <div class="chips">
+      <span class="chip-part"><i style="background:#46d8c2"></i><b>硬件基础</b><span>多一层 local DRAM</span></span>
+      <span class="chip-part"><i style="background:#46d8c2"></i><b>核心思想</b><span>map + reduction_state</span></span>
+      <span class="chip-part"><i style="background:#f0b35a"></i><b>三层分工</b><span>DSL / ddf / tile IR</span></span>
+      <span class="chip-part"><i style="background:#ef8a6f"></i><b>DeepSeek 实例</b><span>V4 decode 一层</span></span>
+    </div>
+    <div class="meta-foot">以 wse_local_memory_programming_model.md 为骨架 · 2026-06 · 本页为长文 HTML 版(设计验证切片)</div>
+  </div>
+</header>
+
+<main>
+  <!-- ===================== 定位 ===================== -->
+  <section id="pos">
+    <div class="shead">
+      <div class="kick"><span class="sq"></span>定位 · The Positioning</div>
+      <h2>三种内存层次取舍:S0 在不在,决定权衡轴</h2>
+    </div>
+    <p class="lead">WSE 与 Groq / Cerebras 的根本分野,是"权重住哪、拿什么换什么"。WSE 多出的那层 per-core local DRAM 既是容量红利,也立起一道带宽天花板 —— 它就是要被打满的 <b>S0</b>。</p>
+    <div class="tbl wide">
+      <table>
+        <thead><tr><th>维度</th><th class="teal">WSE(本文)</th><th>Groq</th><th class="amber">Cerebras</th></tr></thead>
+        <tbody>
+          <tr><td>权重住哪</td><td>per-core local DRAM(~300MB)+ L1</td><td>纯片上 SRAM(~230MB / Groq3 ~500MB)</td><td>纯片上 SRAM(WSE-3 共 44GB)+ 片外 MemoryX 流入</td></tr>
+          <tr><td>屋脊线(bound 在哪)</td><td><b class="hl-t">S0 = local DRAM→L1 权重流</b></td><td>SRAM 带宽 + 跨芯 fabric</td><td>片上 SRAM + on-wafer mesh</td></tr>
+          <tr><td>拿什么换什么</td><td>多一层容量,换来一道带宽天花板</td><td>极致带宽,换来容量受限(靠多芯扩)</td><td>巨量核 + 容量,换来 weight-streaming 编排</td></tr>
+          <tr><td>怎么扩</td><td>片内 256 核 mesh + local DRAM 容量</td><td>跨芯 fabric 拼大模型</td><td>晶圆级 90 万核 + MemoryX / SwarmX</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="note coral">
+      <span class="nlab">S0 不在,S2 就暴露成主角</span>
+      <p>WSE 的设计目标是把延迟钉在 S0(权重流)上,S1(计算)、S2(核间通信)都藏到它影子里。Groq / Cerebras 没有这层 local DRAM,也就没有 S0 这个"藏带宽"的盖子 —— 跨核 / 跨芯通信(S2)直接顶到关键路径,所以两家都把编译器做成 <b>cycle 级 / weight-streaming 的全局静态调度</b>。</p>
+    </div>
+  </section>
+
+  <!-- ===================== 核心思想 ===================== -->
+  <section id="thesis">
+    <div class="shead">
+      <div class="kick"><span class="sq"></span>核心思想 · The Thesis</div>
+      <h2>一切算子 = map(本地产出)+ reduction_state(跨核消解)</h2>
+    </div>
+    <p class="lead">把算子劈成两件事:<b>map</b> 在一个 tile / 分片上本地产生值(可能是欠一次归约的 <b>partial</b>),纯本地、无核间协调;<b>reduction_state</b> 消解 partial —— 这是<b>唯一</b>需要跨核协调的原语。</p>
+    <p>无全局内存 ⇒ partial 不能 materialize 落地再算,必须在飞行中流式消解。于是核心难题收敛成一句话:<b class="hl-t">如何在 local memory 高效处理 reduction_state</b>。让"必须看完整轴才能出第一个结果"的算子(softmax / layernorm)合法的唯一方式,是把归约写成可结合、可增量的状态 monoid,填四个洞:</p>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>洞</th><th>语义</th><th>落到哪条流水</th></tr></thead>
+        <tbody>
+          <tr><td>init()</td><td>中性元;state 恒定大小,L1 驻留,永不 materialize 整轴</td><td>—</td></tr>
+          <tr><td>update(state, tile)</td><td>流式吃一块(容量轴)</td><td><b class="hl-t">S0∥S1</b> 重叠:权重 tile 流到就算</td></tr>
+          <tr><td>merge(state, state)</td><td>跨核 / 跨段合并;必须可结合(分布轴)</td><td><b class="hl-a">S2</b> 藏到 S0 之下:点对点 notify 树,无 barrier</td></tr>
+          <tr><td>finalize(state)</td><td>收尾(softmax rescale / RMSNorm 除 std;sum 无)</td><td>—</td></tr>
+        </tbody>
+      </table>
+      <p class="tcap">sum 是退化态(merge=a+b、finalize 无),online softmax 是满配态 —— 二者走<b>相同</b>的 lowering,只是 merge 不同。</p>
+    </div>
+    <div class="takeaway"><span class="th">∴</span><div>map 对放置无所谓(replica 上算 RMSNorm、shard 上算 matmul tile 都是 map);唯一跨核的是 reduction_state,而它被 local memory 逼出的三性质(在线 / 可结合 / 下游可融合),恰好就是让 S1、S2 藏到 S0 之下的机制。</div></div>
+  </section>
+
+  <!-- ===================== 策略 A ===================== -->
+  <section id="a">
+    <div class="shead">
+      <div class="kick"><span class="sq"></span>DeepSeek 实例 · §4.4.2 · routed expert FFN</div>
+      <h2>策略 A:split-k 行并行 → 末端一次 all-reduce</h2>
+    </div>
+    <p class="lead">FFN down 投影 <code class="k">w2[7168,3072]</code> 收缩 inter 轴。策略 A 切收缩轴(行并行):每核算出一份 <code class="k">partial&lt;hidden&gt;</code>,末端一次 all-reduce 收成 repl。</p>
+    <p>关键约束:split-k 下每个 inter-tile 都<b>写满整个 hidden</b>,所以本核 <code class="k">yp[7168]</code> 没整段算完就不是合法 merge 操作数 —— <b class="hl-c">必须整段算完才发一次</b>。各核长短不一,reduce 因此是<b>末端一小尾</b>,只能靠"别核错峰 + 下段 S0"来藏。</p>
+
+    <div class="diagram wide">
+      <div class="dia-head"><span class="tag tag-teal">A · split-k 行并行 → 末端 all-reduce</span><span class="dia-sub">每核整段算完才发一次 → collective 是末端一小尾</span></div>
+      <div class="gantt">
+        <div class="g-row"><span class="g-lab">c1</span><span class="track"><span class="bar" style="width:46%">S0 载权重 + S1 算 g·u·h·yp</span><span class="t-mark">▸ 发</span><span class="t-wait">最先完,挂树上等</span></span></div>
+        <div class="g-row"><span class="g-lab">c3</span><span class="track"><span class="bar" style="width:58%"></span><span class="t-mark">▸ 发</span></span></div>
+        <div class="g-row"><span class="g-lab">c2</span><span class="track"><span class="bar" style="width:68%"></span><span class="t-mark">▸ 发</span><span class="t-merge">→ merge(c2,c3)</span></span></div>
+        <div class="g-row"><span class="g-lab">c0</span><span class="track"><span class="bar" style="width:76%"></span><span class="t-box">merge(全)→finalize→回程</span></span></div>
+      </div>
+      <p class="g-note">慢核 c0 还在算时,快核早已发完并两两 merge → 这些 S2 全叠在 c0 还在算的时间里,残尾仅 O(log K)。</p>
+      <div class="dram-lane"><span class="dl-lab">local-DRAM 口</span><span class="dl-body">▶ 下一段 / 下一层权重一直在流(reduce 走 NoC + 控制总线,两条物理通道不抢)▶▶</span></div>
+      <div class="dia-cap dia-cap-teal">形状 = 一长条 + 末尾小尾</div>
+    </div>
+
+    <ul class="clean">
+      <li><b>完成才发、一发到底:</b>split-k 输出被抹满 ⇒ 必"算完才发";decode 的 <code class="k">yp</code> 仅 14KB ⇒ 不切 chunk、每核只 notify 一次。</li>
+      <li class="a"><b>跨核重叠免费:</b>快核早早上树不等慢核;父核两两 merge 时慢核还在算 ⇒ S2 的 merge 叠在慢核 S0/S1 之上。</li>
+      <li class="a"><b>与 load_dram 并发 = 不同物理通道:</b>merge / 回程跑 NoC + 控制总线,下一段权重跑 local-DRAM 端口 ⇒ 物理不抢,reduce 尾不进关键路径。</li>
+      <li class="c"><b>唯一不能重叠的</b>是本核产 <code class="k">yp</code> 的那串 matmul(输出被抹满)—— 想让 collective 与产出它的 matmul 重叠,就得换成段终态的 allgather,即下面的策略 B。</li>
+    </ul>
+  </section>
+
+  <!-- ===================== 策略 B ===================== -->
+  <section id="b">
+    <div class="shead">
+      <div class="kick amber"><span class="sq"></span>DeepSeek 实例 · §4.4.2 · 对照</div>
+      <h2>策略 B:split-n 列并行 → 前端 all-gather(h)</h2>
+    </div>
+    <p class="lead">把 w2 改切<b>输出轴 hidden</b>(列并行):每核只算自己的 <code class="k">out[H_p]</code> 段,但需要<b>整条</b> <code class="k">h[3072]</code> ⇒ 中间 h 必须<b>前端 all-gather</b>;收缩在本核内部做完,输出直接 <code class="k">shard&lt;hidden&gt;</code>,无 partial、无末端 reduce。</p>
+    <div class="note amber">
+      <span class="nlab">同一个 Σ_inter,两种消法</span>
+      <p><b class="hl-t">A = reduce-of-partials</b>(末端归约)· <b class="hl-a">B = gather-then-local-sum</b>(前端把 h 搬齐,再本核独立完成归约)。用户只改 w2 一个注解 <code class="k">shard("k")→shard("n")</code>,前端 gather 由 placement 传播自动 derive。</p>
+    </div>
+
+    <div class="code">
+      <div class="cbar"><span class="dot" style="background:#ff5f57"></span><span class="dot" style="background:#febc2e"></span><span class="dot" style="background:#28c840"></span><span class="lab">第二层 ddf IR — 数据驱动累加(非"先 gather 满再算")</span></div>
+<pre><span class="cm">// w1/w3 同 A → %h shard&lt;inter&gt;[3072];本核 inter 段一经 SwiGLU 即 broadcast</span>
+<span class="kw">ddf.cc.allgather</span> %h, out=repl, async   <span class="cstar">// ★ 段终态即发;P 个远端段陆续到</span>
+<span class="cv">%op</span> = ddf.l1.alloc [7168/P], f32     <span class="cm">// 本核 out 段累加器(shard&lt;hidden&gt;,不是 partial)</span>
+<span class="kw">ddf.stream</span> axis=inter_seg, segs=%P {   <span class="cm">// 按 gather 到达的 inter 段流水</span>
+<span class="cstar">^on_arrive</span>(<span class="cv">%hj</span> from core %j):          <span class="cstar">// ★ h_j 一到就算,不等 hf 收齐</span>
+   <span class="cv">%wb</span> = dram_to_l1 %w2[%Hp, %Ij]    <span class="cm">// 本核 out 段 × 该 inter 段权重块(S0)</span>
+   <span class="cv">%op</span> = ddf.k.matmul %hj, %wb, acc=%op <span class="cm">// 到达即累加(S1)</span>
+}                                      <span class="cm">// P 段到齐 ⇒ out[H_p] 终态,收缩在本核闭合</span></pre>
+    </div>
+
+    <div class="diagram wide">
+      <div class="dia-head"><span class="tag tag-amber">B · split-n 列并行 → 前端 all-gather</span><span class="dia-sub">竖看一列 = 同一时刻 · 斜看 = 一段 h 的旅程</span></div>
+      <div class="stair">
+        <div class="s-axis" style="grid-row:1;grid-column:2">t0</div>
+        <div class="s-axis" style="grid-row:1;grid-column:3">t1</div>
+        <div class="s-axis" style="grid-row:1;grid-column:4">t2</div>
+        <div class="s-axis" style="grid-row:1;grid-column:5">t3</div>
+        <div class="s-axis" style="grid-row:1;grid-column:6">t4</div>
+        <div class="s-axis" style="grid-row:1;grid-column:7">t5</div>
+
+        <div class="s-hl" style="grid-column:4;grid-row:2/5"></div>
+
+        <div class="s-lab amber" style="grid-row:2;grid-column:1">S2 收h</div>
+        <div class="chip c-amber" style="grid-row:2;grid-column:2">h0</div>
+        <div class="chip c-amber" style="grid-row:2;grid-column:3">h1</div>
+        <div class="chip c-amber" style="grid-row:2;grid-column:4">h2</div>
+        <div class="chip c-amber" style="grid-row:2;grid-column:5">h3</div>
+
+        <div class="s-lab slate" style="grid-row:3;grid-column:1">S0 载块</div>
+        <div class="chip c-slate" style="grid-row:3;grid-column:3">B0</div>
+        <div class="chip c-slate" style="grid-row:3;grid-column:4">B1</div>
+        <div class="chip c-slate" style="grid-row:3;grid-column:5">B2</div>
+        <div class="chip c-slate" style="grid-row:3;grid-column:6">B3</div>
+
+        <div class="s-lab teal" style="grid-row:4;grid-column:1">S1 累加</div>
+        <div class="chip c-teal" style="grid-row:4;grid-column:4">+0</div>
+        <div class="chip c-teal" style="grid-row:4;grid-column:5">+1</div>
+        <div class="chip c-teal" style="grid-row:4;grid-column:6">+2</div>
+        <div class="chip c-teal" style="grid-row:4;grid-column:7">+3</div>
+      </div>
+      <div class="s-cap">
+        <span class="hot">t2 这一刻:正收 h2 · 正载 B1 · 正算 +0 —— 三段同时在管线里跑</span>
+        <span class="sap">本核自己那段 h(SwiGLU 终态)一算完就 broadcast 给别人 = 别核 S2 行里 hi 的来源(send-as-produced)。</span>
+      </div>
+      <div class="legend">
+        <span><i class="c-amber" style="background:var(--ambbg);border:1px solid #e3b771"></i><b>hi</b> 别核第 i 段 h(已终态)</span>
+        <span><i style="background:#e7edf6;border:1px solid #bfccdf"></i><b>Bi</b> w2[H_q] 第 i 段权重块</span>
+        <span><i style="background:var(--tealbg);border:1px solid #8fd3c6"></i><b>+i</b> out[H_q] += hi·Bi</span>
+      </div>
+      <div class="dia-cap dia-cap-amber">形状 = 楼梯流水;collective 摊进整个 w2</div>
+    </div>
+
+    <ul class="clean">
+      <li class="a"><b>send-as-produced（S2 出）:</b>本核 SwiGLU 算完自己 inter 段即刻 broadcast,<b>不等整段</b> —— 段是终态(对比 A 的 partial 必须整段累加完才发)。</li>
+      <li class="a"><b>consume-on-arrival（S1）:</b>收到任一远端 h 段就立即 matmul-累加进本核 out 段,不等 <code class="k">hf</code> 收齐。</li>
+      <li><b>load_dram 并发（S0）:</b>每个到达的 inter 段配一块 <code class="k">w2[H_p,I_j]</code> 从 local DRAM 流入,与 gather、matmul 在该段对齐。</li>
+    </ul>
+    <p>⇒ 在 inter 的 P 段上 <b class="hl-a">gather(S2) ∥ w2-load(S0) ∥ matmul-acc(S1)</b> 三流水,collective 被<b>摊进整个 w2 计算</b>,而不像 A 吊在末端。</p>
+  </section>
+
+  <!-- ===================== A vs B ===================== -->
+  <section id="ab">
+    <div class="shead">
+      <div class="kick coral"><span class="sq"></span>抉择 · The Trade-off</div>
+      <h2>A vs B:形状即结论</h2>
+    </div>
+    <div class="tbl wide">
+      <table>
+        <thead><tr><th>维度</th><th class="teal">A · split-k 行并行(decode 默认)</th><th class="amber">B · split-n 列并行(对照)</th></tr></thead>
+        <tbody>
+          <tr><td>w2 切哪根轴</td><td>收缩轴 inter(行并行)</td><td>输出轴 hidden(列并行)</td></tr>
+          <tr><td>中间 h</td><td>保持 <code class="k">shard&lt;inter&gt;</code>,不 gather</td><td><b>前端 all-gather</b> h → repl[3072]</td></tr>
+          <tr><td>Σ_inter 怎么消</td><td>reduce-of-partials(末端归约)</td><td>gather-then-local-sum(搬齐再本核归约)</td></tr>
+          <tr><td>w2 输出</td><td><code class="k">partial&lt;hidden&gt;</code> → 末端 all-reduce</td><td><code class="k">shard&lt;hidden&gt;</code>(无 partial、无 reduce)</td></tr>
+          <tr><td>collective 次数</td><td><b class="hl-t">1</b>(reduce 输出 7168)</td><td><b class="hl-a">2</b>(gather h 3072 + 尾端 gather out)</td></tr>
+          <tr><td>collective 与计算</td><td>吊在末端(算完才发)、藏进下段 S0</td><td>摊进 w2 计算(到达即算)、gather∥load∥matmul</td></tr>
+          <tr><td>并发形态</td><td>跨核 skew + 跨段隐藏</td><td>send-as-produced + consume-on-arrival</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p><b>decode 默认 A</b>:列并行→行并行配对让 inter 轴被 w2 收缩"内部"吃掉 ⇒ 零 h gather、全段仅 1 次输出 reduce;B 要先 gather h(且每核重做全 inter 收缩)、再 gather 输出 = 2 次 collective,decode 不划算。<b>B 的价值是显形 allgather 的并发范式</b>:当 collective 必须搬大<b>输入</b>(attention 要 gather KV、或下游确实消费 <code class="k">shard&lt;hidden&gt;</code>)时,"send-as-produced + 到达即算 + 配套 load_dram"就是把 collective 藏进 compute 的标准手法。</p>
+    <div class="takeaway amber"><span class="th">∴</span><div>两图形状差异 = 全部:A 是"一长条 + 末尾小尾"(reduce 吊末端),B 是"楼梯流水"(gather 摊进计算)。decode 默认 A,B 是 allgather 与 compute / load_dram 并发的范式样板。</div></div>
+
+    <div class="foot">WSE 算子编程模型 · 以 local DRAM 为硬件基础的 map + reduction_state 研讨 · 长文 HTML 设计验证切片 · 2026-06</div>
+  </section>
+</main>
+
+<script>
+const prog=document.getElementById('prog');
+const links=[...document.querySelectorAll('#toc a')];
+const secs=links.map(a=>document.querySelector(a.getAttribute('href')));
+function onScroll(){
+  const h=document.documentElement;
+  const p=h.scrollTop/(h.scrollHeight-h.clientHeight||1);
+  prog.style.width=(p*100)+'%';
+  let idx=0;const y=h.scrollTop+h.clientHeight*0.3;
+  secs.forEach((s,i)=>{if(s&&s.offsetTop<=y)idx=i;});
+  links.forEach((a,i)=>a.classList.toggle('on',i===idx));
+}
+document.addEventListener('scroll',onScroll,{passive:true});window.addEventListener('resize',onScroll);onScroll();
+</script>
+</body>
+</html>

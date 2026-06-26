@@ -1,0 +1,12 @@
+这个项目的目标是：探索昇腾新的groq-like芯片上的编程形态对算子编码语言的新要求。
+以前的昇腾NPU的算子编码工具是类似英伟达的GPU，有global_memory
+但是现在的新芯片，称呼为WSE，它的内存是local的
+举例：
+GPU的H100：CudaCore/TensorCore -> L1 cache / sharedmemory(SRAM，核内可见) -> L2 cache / HBM（DRAM 100G左右，核间共享）-> 总线与外部内存交互
+NPU的架构：VectorCore/CubeCore -> L1 / UB(SRAM，核内可见)  -> L2 cache / HBM（DRAM 100G左右，核间共享）-> 总线与外部内存交互
+Groq的架构： 计算Core -> L1 （SRAM，核内可见，核间可访问）  无L2无HBM -> 整芯片有对外内存出口
+WSE的架构：计算Core -> L1（核内可见，通过核间NOC核间可访问） 还有一个核内可见的local DRAM（300M左右，无法核间访问只能与L1互通） -> 芯片有batch_memory通过核间NOC对外交互
+WSE的核间NOC是类集合通信语义，不是完全无感知的load/store，核间有控制总线提供核间的event record/notify能力
+对算子编程的改变：类似于与以前做多卡间的集合通信与计算的融合现在缩小在一个WSE芯片里的感觉
+WSE的核上有 计算与数据搬运两种指令，其中数据搬运指令有从local DRAM搬运到L1，也有从本Core的L1搬运到远端L1的指令，计算的指令只能写到本核的L1
+要求：评估新的WSE架构下对新的编程语言的新诉求
