@@ -2,11 +2,11 @@
 
 > **一句话**:比 Groq 多一层每核 **local DRAM** 的硬件,把算子编程的核心逼成"**一切算子 = map + reduction_state**",落地为**三层分工**(用户 DSL / ddf IR / PTO-like tile IR),全程以 **DeepSeek V4 decode 一层**为实例。
 >
-> 本文是两份历史件 `wse_programming_model_requirements_v2.md`(为什么 / 要什么)+ `wse_distributed_dataflow_ir.md`(IR 规范)按上面四段脊梁的**合并重构版**,自包含。深挖件:`wse_reduction_state_dataflow.md`(reduction_state 4 核走查)。
+> 本文按上面四段主线,把**需求(为什么 / 要什么)与 ddf IR 规范**合并重构而成,自包含;**完整 ddf 指令集规范见 `ffn-flash-ring-opus-code.md` §7**(原独立件 `wse_distributed_dataflow_ir.md` 已整合进那里、删去不再单列)。深挖件:`wse_reduction_state_dataflow.md`(reduction_state 4 核走查)。
 >
 > **与 `ffn-flash-ring-opus-code.md` 的分工**:本文是**设计文档**(设计理念 / 原理 / 要求——为什么 `map + reduction_state`、monoid 的代数性质、三层怎么分、每层职责);`ffn-flash-ring-opus-code.md` 是其**实现补充**(可执行四场景推导 + 完备性证明 + 完整 ddf 指令集规范 + DeepSeek capstone + helion 对照)。**本文持设计理念,ffn 持规范全本与可执行实现**,两者互为佐证、各自完整。
 >
-> **叙事脊梁**:第一部分硬件基础 → 第二部分核心思想 → 第三部分三层分工 → 第四部分 DeepSeek 实例。前三部分立抽象,第四部分把同一层从放置到三层 IR 走到底。**§3.5** 对照同类芯片 Voxel(3D-stacked,模拟器视角);**第五部分**给出当前 decode 纯权重路径的风险与改进;**第六部分**展开大激活区(prefill):batch 大与 seq 长两场景、屋脊线翻面、长 seq 的 ring/striped 注意力。
+> **全文主线**:第一部分硬件基础 → 第二部分核心思想 → 第三部分三层分工 → 第四部分 DeepSeek 实例。前三部分立抽象,第四部分把同一层从放置到三层 IR 走到底。**§3.5** 对照同类芯片 Voxel(3D-stacked,模拟器视角);**第五部分**给出当前 decode 纯权重路径的风险与改进;**第六部分**展开大激活区(prefill):batch 大与 seq 长两场景、屋脊线翻面、长 seq 的 ring/striped 注意力。
 >
 > **一期范围**:FFN 确定性权重计算 > QKV / output projection > 非 FlashAttention 的 attention 周边。**不做**:token-level 动态 dispatch、top-k routing、sampling。静态 shape 优先。
 
@@ -161,7 +161,7 @@ reduction 有两个**互不耦合**的轴,各由不同条件触发、各对应�
 
 ## 2.5 因果链:放置 → partial → 通信
 
-**核间通信的唯一来源**:map 在一个**被 shard 的归约轴**上产生 `partial`。没有 partial 就没有核间通信。**放置决定 partial,partial 决定通信。** 这条因果链是第三、四部分一切讨论的脊梁。
+**核间通信的唯一来源**:map 在一个**被 shard 的归约轴**上产生 `partial`。没有 partial 就没有核间通信。**放置决定 partial,partial 决定通信。** 这条因果链是第三、四部分一切讨论的主线。
 
 `shard` ≠ `partial`(最易混的一处):**`shard` = 切存储**(每核一块完整、最终的片段,如权重 / KV,无需归约);**`partial` = 切计算**(每核一份欠一次归约的部分和,如 split-k matmul 输出 / 跨核 attention 局部 state,**必须** reduce 才能当 dense 用)。权重 / KV 是 `shard`,不是 `partial`;`partial` 是"算出来还没归约"的负债。
 
@@ -323,6 +323,8 @@ DTensor 只当**名词系统**借用:placement 代数(`Shard`/`Replicate`/`Parti
 
 ### 3.3.2 类型系统
 
+> **类型签名各字段的完整取值 / QUANT 格式 / 句柄类型规范见 `ffn-flash-ring-opus-code.md` §7.1**;本节立类型系统的**设计**(PLACEMENT × STORAGE 两正交坐标 + `shard`≠`partial`)。
+
 ```
 !ddf.dtensor< SHAPE, DTYPE, PLACEMENT, STORAGE [, QUANT] >
 ```
@@ -355,25 +357,13 @@ DTensor 只当**名词系统**借用:placement 代数(`Shard`/`Replicate`/`Parti
 
 ### 3.3.3 指令集
 
-异步 op 返回 `token` 并(需要时)累加 `counter`。**三流水归属**:`move.dram_to_l1`=S0、`k.*`=S1、`cc.*`/`write_notify`=S2。两个关键机制埋在语义里:`move.dram_to_l1` 的"多 outstanding、与计算并发"是 S0∥S1 重叠的实现;`cc.*`/`wait` 的"异步完成计数、非顺序栅栏"是 S2 藏到 S0 之下的实现。
+> **完整八族指令逐 op 表(语义 / 参数 / 流水归属)见 `ffn-flash-ring-opus-code.md` §7.2**;本节只立**指令分族的设计**与流水归属,不复列逐 op。
 
-**Residency**:`ddf.resident.table @w {...}`(编译期已知地址);`ddf.resident.lookup @w[%leid],"up"`→`wref`(运行期传 id 查表拿 handle,不搬运;expert shard 同构 ⇒ indexed lookup,正合 DeepSeek 256 expert)。
+异步 op 返回 `token` 并(需要时)累加 `counter`。**指令按"族"前缀分类、前缀即流水归属**:`ddf.move.*`(DRAM↔L1 / 远端写)= **S0 / S2**、`ddf.k.*`(核内 map,降第三层)= **S1**、`ddf.cc.*`(跨核 collective)= **S2**、`ddf.stream` / `ddf.ring`(容量 / 分布 movement、携 state)、`ddf.reduce_op` / `reduce.*`(注册 + 调 monoid)、`ddf.resident.*`(查表不搬)、`ddf.wait` / `on_arrive` / `kernel.*`(完成计数同步 + 生命周期)。两个关键机制埋在语义里:`move.dram_to_l1` 的"多 outstanding、与计算并发"是 **S0∥S1 重叠**的实现;`cc.*` / `wait` 的"异步完成计数、非顺序栅栏"是 **S2 藏到 S0 之下**的实现。
 
-**Movement**(显式异步,完成计数):
+**Residency(设计:查表不搬运)**:`ddf.resident.lookup @w[%leid]` → `wref`(运行期传 id 查表拿 handle、不搬运;expert shard 同构 ⇒ indexed lookup,正合 DeepSeek 256 expert)。
 
-| Op | 语义 |
-|---|---|
-| `ddf.move.dram_to_l1 %src,%buf` | local DRAM→本核 L1,多 outstanding,与计算并发;incr counter |
-| `ddf.move.write_notify %src,%dst_core,%slot,%ctr` | 本核 L1→**远端 L1** + 完成累加远端 ctr(=NVSHMEM put-signal);**低层原语,用户碰不到,仅 reduction lowering 用** |
-| `ddf.move.batch_bcast / batch_store_slice` | 对外 I/O 边界原语;**decode 计算模型假设 I/O 已在 L1、先不用**,保留备用 |
-
-**Sync**(完成计数,非顺序栅栏):`ddf.wait %c,%N`(等 counter≥N,顺序无关);`ddf.on_arrive %c,%N {}`(数据驱动,到达即触发)。**流式 allgather 另有带来源标签变体 `ddf.on_arrive %stream as (%src,%seg)`**(§3.3.7 数据驱动 allgather):counter 只数"来了几个",source tag 才知"谁来了"、能按源配权重。
-
-**Compute**(map,降第三层):`ddf.k.matmul`(可带 `dequant`/`acc=`)、`k.act/ew/add/max/exp/sub/mul/div/rowmax/rowsum/rsqrt/epilogue`。输出恒 `l1`、本核作用域。
-
-**Cross-core collective**(§3.3.6 专讲):`ddf.cc.reduce`(算术 combine,partial→resolved;`out=repl` 为 all-reduce、`out=shard<n>` 为 reduce-scatter)、`ddf.cc.allgather`(移动 combine,shard→repl)、`ddf.cc.broadcast`。
-
-**Kernel**:`ddf.kernel.persistent @f(...){... ddf.kernel.complete group=}`(complete = 组内 counter + 顶层稀疏全局 event,**不要全局 barrier**)。
+**三个完成计数概念不合并(设计判断)**:`token`(SSA 1-to-1 数据依赖边)/ `counter`(N-to-1 扇入完成计数,`write_notify` 累加、受 §3.3.8 规则 6 配平)/ **source-tag**(`on_arrive %stream as (%src,%seg)`:counter 只数"几个"、tag 才知"谁来"、能按源配权重,流式 allgather 用,§3.3.7)。三者 arity 与 lowering 不同。
 
 ### 3.3.4 枢纽:`reduction_state`
 
@@ -527,17 +517,9 @@ FFN-B 是合法例:`h_j`(来源核 j 的 inter 段终态)一到,配本核 `w2[H_
 
 ### 3.3.8 Verifier 规则(死锁自由 by construction)
 
-1. 计算只写本核 L1;`matmul` 输入 `l1`;`dram_to_l1` 源 `ldram`/目标 `l1`。
-2. **placement 闭合**:`partial` 被当 dense 消费前必须经 `cc.reduce`/`cc.allgather` 解析;`stream<axis>` 只能顺序消费。
-3. **沿归约轴必须经 `reduce_op`**(禁止 non-streamable 算子)。
-4. `reduce_op`:state 恒定大小;`merge` 标 `@associative` 才允许重排树。
-5. carried state L1 驻留,不可被 double-buffer 轮换。
-6. **完成计数配平**:每个 `wait(ctr,N)` 的 ctr 恰由 N 个 producer 累加;父入站 slot 数=孩子数。
-7. **驻留闭合(屋脊线)**:标 `l1` 的激活 / 中间值 / reduction state 全程不得降到 `ldram`(spill 偷 S0);`ldram` 只承载经 S0 流入的权重 / KV。
-8. **dataflow 图无环**(含 reduce 树)⇒ KPN 确定性 + 无死锁。
-9. **流式 allgather(source-tagged)另加 4 条**(详见 §3.3.7「数据驱动 allgather」):① 每事件唯一 `(src_id,seg_id,epoch)`;② `wait(done,N)` 配平 + slot/bitmap 覆盖完整不重叠(规则6 的 allgather 版);③ slot 编译期定深 ≥ 最大 outstanding × epoch(规则5 的跨 token 复用版,静态查、免 runtime credit);④ consumer 须声明 `fold.update` contract,不满足则禁流式、回退 materialize。
+> **完整 9 条 verifier 规则见 `ffn-flash-ring-opus-code.md` §7.6**;本节只立验证器的设计立场。
 
-性能 hint **不得改通信结构、不得把 `l1` 中间值打到 `ldram`**。
+验证器**只查合法性、不查性能**,且"死锁自由"是**构造性的**(by construction)、非靠运行期检测。核心不变量四条:① **placement 闭合**(`partial` 当 dense 用前必经 `cc.reduce`/`cc.allgather` 解析)② **完成计数配平**(每 `wait(ctr,N)` 恰 N 个 producer 累加 = §3.3.7 notify 树底座)③ **驻留闭合**(标 `l1` 的中间值 / reduction state 全程不 spill 到 `ldram`、不偷 S0,§1.4 屋脊线铁律)④ **dataflow 图无环**(含 reduce 树)⇒ KPN 确定性 + 无死锁。流式 allgather 的 source-tagged 变体另加 4 条(§3.3.7)。性能 hint 不得改通信结构、不得把 `l1` 中间值打到 `ldram`。
 
 ### 3.3.9 形状不整除 / 不足:静态 ragged 放置(切分单元 = tile,余数不靠 padding)
 
@@ -680,7 +662,7 @@ decode 本质两件事:① **打满 S0**(DRAM 侧:真拿得到 `BW_dram` 吗)②
 - **超连接(HC):残差流是 `[1,1,4,7168]`**(hc_mult=4,4 路并行流);每个 attn/ffn 前后有 hc_mix 把 4 路混成 `[1,1,7168]` 再展开回 4 路。
 - **注意力是稀疏的,不是 dense over S**:每层只 attend **top-1152 行**(window 128 + 压缩/选中 1024),非全 128K。ratio=128 层直接用压缩缓存;ratio=4 层多一个 **indexer**(从 32768 压缩块 topk 选 1024)。
 
-一层骨架(Block.forward):
+一层结构(Block.forward):
 
 ```
 block_in[1,1,4,7168]
@@ -748,7 +730,7 @@ hc_pre_attn(repl)─RMSNorm(repl)─q 投影(→repl,2 次小 collective 藏 S0)
 
 ## 4.4 三层层层分解:两个真实算子段
 
-整层骨架见 §4 引言、collective 全景见 §4.3。这里取两个有代表性的真实算子段,各自从第一层 DSL 降到第三层 tile IR 走通:**段一 Q 低秩投影**(示范 split-k 小下投影 + 本地 RMSNorm + split-n column-parallel),**段二 routed expert FFN**(示范列并行→行并行配对、末端一次 reduce)。
+整层结构见 §4 引言、collective 全景见 §4.3。这里取两个有代表性的真实算子段,各自从第一层 DSL 降到第三层 tile IR 走通:**段一 Q 低秩投影**(示范 split-k 小下投影 + 本地 RMSNorm + split-n column-parallel),**段二 routed expert FFN**(示范列并行→行并行配对、末端一次 reduce)。
 
 ### 4.4.1 段一:Q 低秩投影(`x[7168] → q[128,512]`)
 
@@ -1091,9 +1073,9 @@ B 条序列互相独立,每条注意力自成一体:
 
 **ring attention 不是新原语**——是本文档已有两半的合成:
 1. **online-softmax = reduction_state 满配态**(§2.2 online reduction monoid):流式过 key 轴、state 恒定、不 materialize S×S = FlashAttention 的核(2205.14135 / FA-2 2307.08691),这半已有。
-2. **KV 环形循环 = compute-shift / 策略 B 的 send-as-produced**(§3.5 / §4.4.2):策略 B 的 `cc` 循环 + `on_arrive` 数据驱动 + 配套 load 就是它的并发骨架(楼梯流水),这半也已有。
+2. **KV 环形循环 = compute-shift / 策略 B 的 send-as-produced**(§3.5 / §4.4.2):策略 B 的 `cc` 循环 + `on_arrive` 数据驱动 + 配套 load 就是它的并发框架(楼梯流水),这半也已有。
 
-落到 ddf(复用 §4.4.2 策略 B 骨架,把 `@sum` 换成 `@online_softmax`,把 collective 换成最近邻环):
+落到 ddf(复用 §4.4.2 策略 B 框架,把 `@sum` 换成 `@online_softmax`,把 collective 换成最近邻环):
 
 ```mlir
 // 每核持 Q 段(shard<S_q>)+ 一个 KV 段;沿核环循环 KV,online-softmax 增量累积

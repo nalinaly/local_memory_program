@@ -43,7 +43,7 @@
 2. **monoid 退化↔满配谱**(§2.2):**`sum` 是退化态**(`update`=核内累加、`merge`=两两加、**`finalize`=无**),FFN split-k 的归约;**`online_softmax` 是满配态**(`update`/`merge` 带 running-max rescale、`finalize`=`acc/l`),Flash/Ring 的归约。**同一 online reduction monoid,FFN 在退化端、attention 在满配端**——本文第一层把两者都 `@wse.reduction_state(...)` 注册进同一个 `wse`,§6.3 实测同时跑。
 3. **部署在哪根轴**(§2.4):**容量 streaming**(核内沿一根轴流式 `update`,数据不动,藏 S0)vs **分布 reduction**(归约轴 shard 到多核产 `partial`,`merge` 上树/环搬,藏 S2)。FFN 主要在分布轴(权重 shard)+ 核内 inter 流式;Flash 纯容量轴;Ring 纯分布轴。
 
-### 0.3 完备性命题 + 证法骨架
+### 0.3 完备性命题 + 证法框架
 
 **命题**:界面原语集 `{ map + reduction_state(online reduction monoid)+ placement + ddf 搬运(stream/notify 树/ring) }` 足以表达**三类操作数溢出 × 两根部署轴**的全部组合,无需任何第三种抽象。
 
@@ -544,7 +544,7 @@ def flash_state(Q, K, V, kv_tile, causal=False):       # = flash_attention 但�
     for kt, vt, ki in wse.stream(wse.tensor(K), wse.tensor(V), axis="S", tile=kv_tile):
         st = attn_step(st, Q, np.arange(Q.shape[0]), kt.data, vt.data, ki, scale, causal)
     return st
-def reduce_tree(states, merge):                        # 两两 merge 上树(= cc.reduce 的算术零件;notify 树是骨架,§7)
+def reduce_tree(states, merge):                        # 两两 merge 上树(= cc.reduce 的算术零件;notify 树是框架,§7)
     while len(states) > 1:
         nxt = [merge(states[i], states[i+1]) for i in range(0, len(states)-1, 2)]
         if len(states) % 2: nxt.append(states[-1])
@@ -802,7 +802,7 @@ V4 长 seq **不是教科书 dense attention**(据本仓 `deepseekV4-inference/`
 - **`Flash ⊂ Ring`**:P=1 时 Ring 退化为 Flash(§6.3 实测 `max|Δ|=0`);Ring 每核每轮内层就是 Flash。
 - **FFN 分布 reduction ≅ attention 跨核 online-merge**:FFN 的 `split-k→partial<hidden>→cc.reduce(@sum)` 与 Ring 的 `跨核 state merge(@online_softmax)` 是**同一个"分布 reduction"机制**,只 merge 函数不同(sum vs online-softmax rescale)——同一 notify 树/环拓扑。
 - **FFN-B 楼梯 = Ring 环(同一个 `ddf.ring`)**:FFN-B 的 `cc.allgather` 在 mesh 上 lower 成 ring-forward(§1.4),与 Ring(§3.4)**复用同一 `ddf.ring` 拓扑 + `write_notify`/`wait` 环**(每核每轮发一段∥收一段∥载∥算),只 monoid 不同——**B=`@sum` 就地累加 / Ring=`@online_softmax` rescale 合并**。同一分布 reduction、只换 merge,不是"相似",是字面同构。
-- **退化↔满配连续**:`sum`(FFN)与 `online_softmax`(Flash/Ring)走相同 lowering、只 merge 不同(§2.2);把 FFN 的 `@sum` 换成 `@online_softmax`、`matmul`-map 换成 `score`-map+`attn_step`,FFN 的 ddf 骨架就变成 attention 的——**界面是连续的,没有断层**。
+- **退化↔满配连续**:`sum`(FFN)与 `online_softmax`(Flash/Ring)走相同 lowering、只 merge 不同(§2.2);把 FFN 的 `@sum` 换成 `@online_softmax`、`matmul`-map 换成 `score`-map+`attn_step`,FFN 的 ddf 结构就变成 attention 的——**界面是连续的,没有断层**。
 
 ### 6.3 统一自测(可直接运行,**已实测**)
 
@@ -1204,7 +1204,7 @@ ddf.placement @v4_decode_layer {                 // 256 核、每核 L1 + 私有
 //       wo_b/w2 收缩轴 shard ⇒ partial<hidden> → ②③ all-reduce;indexer 64 index-head shard ⇒ ⓪(仅 ratio=4)。
 ```
 
-**第一步 · 第一层 DSL(用户只写 placement,collective 不出现)**——一层骨架按 Block.forward,残差流全程 `repl`:
+**第一步 · 第一层 DSL(用户只写 placement,collective 不出现)**——一层结构按 Block.forward,残差流全程 `repl`:
 
 ```python
 x   = wse.hc_pre_attn(block_in); x = wse.rmsnorm(x, w.attn_norm)          # repl,零通信

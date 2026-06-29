@@ -146,7 +146,7 @@ ddf.reduce_op @online_softmax @associative @commutative {
 
 - `merge` 是 monoid 的一个 **operation**——纯算术,合两个 state,不涉通信、不涉拓扑。
 - 把 `merge` 沿 reduce 树/环铺开 + `write_notify`/完成计数 = **`cc.reduce @online_softmax`**(跨核 collective)。
-- 即:`merge` 是算术**零件**,`cc.reduce` 是把零件铺到拓扑的通信**骨架**;K 核二叉树 = (K−1) 次 `merge` + (K−1) 段 `write_notify`。§4.2 的逐核 `ddf.reduce.merge` 就是这个铺开。
+- 即:`merge` 是算术**零件**,`cc.reduce` 是把零件铺到拓扑的通信**框架**;K 核二叉树 = (K−1) 次 `merge` + (K−1) 段 `write_notify`。§4.2 的逐核 `ddf.reduce.merge` 就是这个铺开。
 
 ### 4.1 树形(编译器据 mesh 拓扑选,举 4 核二叉树)
 
