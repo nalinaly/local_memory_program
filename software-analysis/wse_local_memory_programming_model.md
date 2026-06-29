@@ -4,6 +4,8 @@
 >
 > 本文是两份历史件 `wse_programming_model_requirements_v2.md`(为什么 / 要什么)+ `wse_distributed_dataflow_ir.md`(IR 规范)按上面四段脊梁的**合并重构版**,自包含。深挖件:`wse_reduction_state_dataflow.md`(reduction_state 4 核走查)。
 >
+> **与 `ffn-flash-ring-opus-code.md` 的分工**:本文是**设计文档**(设计理念 / 原理 / 要求——为什么 `map + reduction_state`、monoid 的代数性质、三层怎么分、每层职责);`ffn-flash-ring-opus-code.md` 是其**实现补充**(可执行四场景推导 + 完备性证明 + 完整 ddf 指令集规范 + DeepSeek capstone + helion 对照)。**本文持设计理念,ffn 持规范全本与可执行实现**,两者互为佐证、各自完整。
+>
 > **叙事脊梁**:第一部分硬件基础 → 第二部分核心思想 → 第三部分三层分工 → 第四部分 DeepSeek 实例。前三部分立抽象,第四部分把同一层从放置到三层 IR 走到底。**§3.5** 对照同类芯片 Voxel(3D-stacked,模拟器视角);**第五部分**给出当前 decode 纯权重路径的风险与改进;**第六部分**展开大激活区(prefill):batch 大与 seq 长两场景、屋脊线翻面、长 seq 的 ring/striped 注意力。
 >
 > **一期范围**:FFN 确定性权重计算 > QKV / output projection > 非 FlashAttention 的 attention 周边。**不做**:token-level 动态 dispatch、top-k routing、sampling。静态 shape 优先。
@@ -130,6 +132,8 @@ online softmax:  update: s=Q·Kⱼᵀ; m'=max(m,rowmax s); c=exp(m-m'); p=exp(s-
                  merge:  m=max(mₐ,m_b); l=lₐe^(mₐ-m)+l_b e^(m_b-m); acc 同式;  finalize: acc/l
 sum(matmul 切 k):update: acc+=tile;  merge: a+b;  finalize: —
 ```
+
+**两种"加权"别混(规约 ≠ 裸 `sum`,但加权不在 `finalize`)**:`merge` 里的 `e^(mᵢ-m)` 是**对齐 max 基准**的 rescale(各 partial 的 `l/acc` 在自己局部 max 下算,基准不同不能裸加),贯穿整个规约;`finalize` 的 `acc/l` 才是 softmax 的归一化除法。rescale 必须落在 `merge`——依赖合并时才知的相对 max 差、running max 每步变,不同基准的 `Vⱼ` 一旦混进同一个 `acc` 即不可分离 ⇒ **state 必须带 `m`**(只传 `(l,acc)` 算不出 rescale)。`sum` 退化态无 `m`、`merge` 裸加、无 `finalize`,正因它数据无关、不需对齐基准。
 
 **一个抽象解决三件事**:在线化(去 op)、跨核无 barrier 合并(可结合 ⇒ 点对点树)、reduce 树拓扑自由重排。
 
@@ -298,6 +302,8 @@ DTensor 只当**名词系统**借用:placement 代数(`Shard`/`Replicate`/`Parti
 
 ## 3.3 第二层:ddf IR
 
+> **本节阐述 ddf 的设计原理与分工**(类型系统 / 指令族 / `reduction_state` 枢纽 / 放置传播 / 核间通信机制的**为什么**);**完整指令集逐 op 表、verifier 全条目、可执行 ddf 用例**见 `ffn-flash-ring-opus-code.md` **§7(规范手册)** + **§1–§3(四场景 ddf 实例)**——本节持原理,ffn 持规范全本。
+
 ### 3.3.1 记号约定(`ddf.<族>.<op>`)
 
 指令按"族"前缀分类,前缀即角色:
@@ -457,6 +463,8 @@ decode 一层默认全部"保持 shard":up/gate 的 `shard<inter>` 被 down 收�
 ```
 
 **无 barrier**:每个 `wait` 只盯自己 counter、只被直接孩子累加,无关核不参与;到达顺序无关;依赖结构是树非栅栏,关键路径 `O(log K)`(256 核 = 8);merge 可结合 ⇒ 编译器随便搭树;背压免费(父给孩子留固定小 slot)。**all-reduce 变体** = 上面这棵 reduce 树 + 根 finalize 后沿同一棵树广播回(再一程 O(log K))。**4 核完整走查见 `wse_reduction_state_dataflow.md`。**
+
+**`@online_softmax` 比 `@sum` 每节点多付什么(树拓扑 + `write_notify` 底座两者共用,只换节点运算与 state)**:每节点(每行,`d=d_v`)——`@sum` = `acc` 上 `d` 加;`@online_softmax` = `m=max`(标量)+ `e^(mᵢ-m)` 两次(标量 rescale 因子,max 占优一边 `=1` 可省)+ `acc` 上 `2d` 乘 + `d` 加(rescale-then-add)+ `l` 标量同式(`2` 乘 + `1` 加)。三判断:① **`exp` 不是大头**——只在标量 max 流、`O(rows)` 不随 `d` 放大;② 真正多出的是 **`acc` 的 rescale 乘法**(`2d`,类 axpy,有 FMA 则与裸加近);③ **通信量几乎不变**——state 只多带 `m,l` 两标量/行,相比 `acc[d]` 增量 ~`2/d`(`d=512` 时 0.4%),NoC 搬的仍是 `acc`。**更本质:`@sum` 数据无关(可硬连线 in-network reduce-add),`@online_softmax` 的 `merge` 数据依赖(rescale 依赖运行期 `m`)⇒ reduce 节点须可编程跑 max→exp→scale-add、不能用纯 add 引擎——这正是 `cc.reduce` 的 `@` 必须挂可注册 monoid(§3.3.4)、而非硬连 `sum` 的根因。** 算力增量(`2d` 乘 + 标量 exp)在 decode 访存 bound 下被 `acc` 搬运(S0/NoC)掩盖、不上关键路径。**GPU 实证**:torch decode 的 split-kv combine(`flex_decoding.py:433-460` 一趟 rescale-sum;`flash_attn/flash_api.cpp:326-356` 开 `out_accum/softmax_lse_accum`)把各 split partial 落**全局内存** accum buffer 再起独立 combine kernel 读回——又一个 §3.4 的 `workspaceGlobal_`;WSE 无 GM ⇒ 同一 `merge` 压成本节的 L1 reduce 树(无 GM workspace、无独立 combine pass)。
 
 **成本 = S2 能不能藏到 S0 之下**:只要藏得进 S0(权重流)影子就不进关键路径;一旦暴露(同步、量太大、树太深),就把 S0 顶到一边、屋脊线塌。上面的 notify 树 + 完成计数正是为了让 S2 与 S0 重叠。判定:归约轴绑定必须分布的大张量(KV/被 shard 权重收缩轴)→ **值得付**;归约对象是小激活(RMSNorm Σx²)→ **改用 replicate-and-recompute**(§2.4)。
 
@@ -660,6 +668,9 @@ decode 本质两件事:① **打满 S0**(DRAM 侧:真拿得到 `BW_dram` 吗)②
 ---
 
 # 第四部分 · 实例参考:DeepSeek V4 decode 一层
+
+> **【已整合 · 以 ffn 为准】** 本部分的完整可执行实例(第一层 DSL → 第二层 ddf IR → 第三层 tile IR 三层 capstone + 三处 collective 走查)已整合进 `ffn-flash-ring-opus-code.md` **§9(落到真实模型:DeepSeek V4)**。本文档此部分保留 spec 视角;**实例细节以 ffn §9 为准**(避免两份漂移)。
+
 
 一个 decode step、batch=1、单 token、上下文 `L_cache=128K`。**真实结构据 `deepseekV4-decode_128k_ascii_shapes.md`(基于 model.py / kernel.py)**——那份按 MP=8 给 local shape,本文按 **WSE 256 核**重标放置(差异见 §4.1)。
 
@@ -1012,6 +1023,9 @@ decode 是 GEMV(M=1),§3.4 复用 GEMM 向的 Cmct,M=1 padding 到 systolic arra
 ---
 
 # 第六部分 · 大激活区(prefill):屋脊线翻面 + batch 与 seq 分叉
+
+> **【已整合 · 以 ffn 为准】** 本部分 prefill 大激活区分析(屋脊线翻面 / batch·seq 分叉 / Groq·Cerebras 对照 / 旧界面适配)已整合进 `ffn-flash-ring-opus-code.md` **§5(prefill 大激活区)**。本文档此部分保留 spec 视角;**细节以 ffn §5 为准**。
+
 
 > 一期(§1.4)钉死 decode、batch=1、小激活;本部分是它的**反面**。激活一大,decode 那套(钉 S0、把 S1/S2 藏到它影子下、激活全程驻 L1)整个翻面。**两条把激活变大的路——batch 大、seq 长——在线性层里同构,在注意力里分叉**;长 seq 处确实要 ring-attention 一类操作,但在本模型里它不是新原语,是 §2(online-softmax monoid)+ §3.5(compute-shift 循环)两半的合成。本部分仍属 prefill 区、超出一期 decode 范围,但据上半设计判断:**不需发明新抽象**。周边参考(Voxel compute-shift = Cannon systolic / Ring Attention / Striped 因果均衡 / FlashAttention / Megatron SP·CP + Ulysses 的 ring-vs-all-to-all / Groq·Cerebras 在 prefill 的实测取舍)随文标注,来源见节末。
 

@@ -1,3 +1,7 @@
+> **【已整合 · 标废】** 本文档(第二层 ddf IR 规范)已整合进 `ffn-flash-ring-opus-code.md` 的 **§7 第二层 ddf IR 完整规范(参考章节)**(类型/指令/reduction_state/核间通信/verifier)+ 各场景 **§1.4 / §2.4 / §3.4**(具体 ddf 用例)。此处保留为历史原稿;后续以 ffn 文档为准。
+
+---
+
 # WSE Distributed Dataflow IR (`ddf`) — 指令集 + DeepSeek V4 decode 三层分解
 
 > 定位:`wse_programming_model_requirements_v2.md` 复用边界图里**第二层**——把 placement / movement / 完成计数 / 点对点 notify 链 / streaming / residency 变显式;**核内 map 计算降到第三层 PTO-like tile IR**(CATLASS + AscendC)。MLIR 方言风格,方言名 `ddf`,对接 PTO `.pto` + bisheng。
