@@ -21,8 +21,8 @@
 - **`software-analysis/wse_local_memory_programming_model.md`** = **设计文档(入口)**:硬件 + 核心思想 + 三层 IR **原理** + 第五部分风险分析 + Voxel/Groq/Cerebras 对照。持**设计理念 / 原理 / 要求**。
 - **`software-analysis/ffn-flash-ring-opus-code.md`** = **实现补充**:可执行四场景(FFN/Flash/Ring/RMSNorm)+ 完备性证明 + **ddf 规范全本(§7)** + DeepSeek decode capstone(§9)+ helion 对照。持**规范全本 / 可执行 / 证明**。
 - 两者**双向交叉引用、各自完整**——逐字会重复的"规范全本 / 代码"只在 ffn;改其一时注意另一份是否需同步(设计理念以主文档为准、规范与实现以 ffn 为准)。
-- `wse_reduction_state_dataflow.md` = reduction_state 的 4 核走查(深挖件)。
-- `wse_distributed_dataflow_ir.md` = **已标废**(整合进 ffn §7),仅留历史原稿。
+- reduction_state 深挖要点已并入**主文档 §3.3.4 + ffn §7.5**;`wse_reduction_state_dataflow.md` **保留为历史存档(不再维护、不作参考对象)**。
+- `wse_distributed_dataflow_ir.md` = **已整合进 ffn §7 并删除**(不再单列)。
 - **不改内容**:`ffn-gpt-code.md`、`wse-gpt.md`、`*-review-gpt.md`(均为 GPT 产物);review 文件保留(`ffn-flash-ring-opus-code-review-opus.md` 是"第一层动词准入判据"的出处)。
 - `deepseekV4-config.json` / `deepseekV4-decode_128k_ascii_shapes.md` / `deepseekV4-inference/` = V4 配置与 shape 参考。
 

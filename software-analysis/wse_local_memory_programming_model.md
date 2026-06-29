@@ -2,7 +2,7 @@
 
 > **一句话**:比 Groq 多一层每核 **local DRAM** 的硬件,把算子编程的核心逼成"**一切算子 = map + reduction_state**"(严格说指**撑爆 L1、需切分**的算子;数据依赖 dispatch 与 scan/前缀和属正交类、不在此命题内,见 ffn §8.5.2),落地为**三层分工**(用户 DSL / ddf IR / PTO-like tile IR),全程以 **DeepSeek V4 decode 一层**为实例。
 >
-> 本文按上面四段主线,把**需求(为什么 / 要什么)与 ddf IR 规范**合并重构而成,自包含;**完整 ddf 指令集规范见 `ffn-flash-ring-opus-code.md` §7**(原独立件 `wse_distributed_dataflow_ir.md` 已整合进那里、删去不再单列)。深挖件:`wse_reduction_state_dataflow.md`(reduction_state 4 核走查)。
+> 本文按上面四段主线,把**需求(为什么 / 要什么)与 ddf IR 规范**合并重构而成,自包含;**完整 ddf 指令集规范见 `ffn-flash-ring-opus-code.md` §7**(原独立件 `wse_distributed_dataflow_ir.md` 已整合进那里、删去不再单列)。reduction_state 的 monoid 原理见 §2.2 / §3.3.4、跨核 4 核 reduce 树走查见 `ffn-flash-ring-opus-code.md` §7.5。
 >
 > **与 `ffn-flash-ring-opus-code.md` 的分工**:本文是**设计文档**(设计理念 / 原理 / 要求——为什么 `map + reduction_state`、monoid 的代数性质、三层怎么分、每层职责);`ffn-flash-ring-opus-code.md` 是其**实现补充**(可执行四场景推导 + 完备性证明 + 完整 ddf 指令集规范 + DeepSeek capstone + helion 对照)。**本文持设计理念,ffn 持规范全本与可执行实现**,两者互为佐证、各自完整。
 >
@@ -371,6 +371,10 @@ DTensor 只当**名词系统**借用:placement 代数(`Shard`/`Replicate`/`Parti
 
 `update` 与 `merge` 服务两个正交轴(§2.4):`update` 由"轴装不装得下 L1"触发(容量,= S0 节拍);`merge` 由"`partial` 是否存在"触发(分布,= S2),而 `partial` 是否存在取决于归约轴是否绑定必须分布的大张量。编译器**独立**开两个开关。
 
+**`update`/`merge` 是语义角色、核内/核间只是 lowering 位置(非硬绑定)**:`update` 吃**原始 tile**(K/V、score、matmul tile)推进 state、`merge` 合**两个已成形 state**——常见落法是 `update` 核内流式 / `merge` 核间合并,但都能反过来(单核把大 block 切 sub-block 各 `update` 出小 state 再核内 `merge` = 向量 lane / tile-group 的树归约;`update` 也能吃已写到本核 L1 的远端 tile)。所以**语义角色 ≠ lowering 位置**:容量轴主要用 `update`、分布轴主要用 `merge`,而非"`update` 永远核内、`merge` 永远核间"。
+
+**`finalize` 与 `update`/`merge` 正交,除法隔离到 finalize**:`update`/`merge` **只累加未归一化的分子 `acc` 与分母 `l`、全程不除**,`finalize` 末端做唯一一次 `acc/l`。两个原因:① 分母 `l` 要整条归约轴累完才定,中途除用的是 partial 分母、结果错;② **除法破坏结合律**,隔离到 finalize 才能让 `merge` 保持可结合、reduce 树自由重排。所以单核 Flash(无跨核 merge)同样有 finalize——它是 softmax 归一化本身,不是跨核合并的尾巴。
+
 **自定义 `reduction_state` 开放注册(档2),verifier 守门**:用户可注册任意归约,合法当且仅当 state 恒定大小、`merge` 标 `@associative`、四个 operation **纯本地**(不含 I/O、不引用别的核、不分配无界 state)。边界 = **声明式可结合归约,不是命令式通信**(能写"怎么合"、写不了"发给哪个核");跨核 lowering 是编译器的事。
 
 **两遍流式(RMSNorm / 标准 softmax)由编译器自动识别,无 `two_pass_stream` 关键字**:`finalize` 需先拿到整轴全局 state 再逐元素 rescale ⇒ 两遍(RMSNorm 的 Σx²、标准 softmax 的 max+sum);online softmax 把 rescale 折进 running acc ⇒ 单遍。第二遍代价由容量决定(同 streaming 判据):轴装得下 L1(decode 的 H)⇒ 本地再读一遍、免再 stream;装不下 ⇒ 重发 S0 再 stream。
@@ -452,7 +456,7 @@ decode 一层默认全部"保持 shard":up/gate 的 `shard<inter>` 被 down 收�
 // 根 c0: %S0=stream{...}; wait %ctr0,2; %r=merge(merge(%S0,slot[1]),slot[2]); finalize(%r)
 ```
 
-**无 barrier**:每个 `wait` 只盯自己 counter、只被直接孩子累加,无关核不参与;到达顺序无关;依赖结构是树非栅栏,关键路径 `O(log K)`(256 核 = 8);merge 可结合 ⇒ 编译器随便搭树;背压免费(父给孩子留固定小 slot)。**all-reduce 变体** = 上面这棵 reduce 树 + 根 finalize 后沿同一棵树广播回(再一程 O(log K))。**4 核完整走查见 `wse_reduction_state_dataflow.md`。**
+**无 barrier**:每个 `wait` 只盯自己 counter、只被直接孩子累加,无关核不参与;到达顺序无关;依赖结构是树非栅栏,关键路径 `O(log K)`(256 核 = 8);merge 可结合 ⇒ 编译器随便搭树;背压免费(父给孩子留固定小 slot)。**all-reduce 变体** = 上面这棵 reduce 树 + 根 finalize 后沿同一棵树广播回(再一程 O(log K))。**4 核完整走查见 `ffn-flash-ring-opus-code.md` §7.5。**
 
 **`@online_softmax` 比 `@sum` 每节点多付什么(树拓扑 + `write_notify` 底座两者共用,只换节点运算与 state)**:每节点(每行,`d=d_v`)——`@sum` = `acc` 上 `d` 加;`@online_softmax` = `m=max`(标量)+ `e^(mᵢ-m)` 两次(标量 rescale 因子,max 占优一边 `=1` 可省)+ `acc` 上 `2d` 乘 + `d` 加(rescale-then-add)+ `l` 标量同式(`2` 乘 + `1` 加)。三判断:① **`exp` 不是大头**——只在标量 max 流、`O(rows)` 不随 `d` 放大;② 真正多出的是 **`acc` 的 rescale 乘法**(`2d`,类 axpy,有 FMA 则与裸加近);③ **通信量几乎不变**——state 只多带 `m,l` 两标量/行,相比 `acc[d]` 增量 ~`2/d`(`d=512` 时 0.4%),NoC 搬的仍是 `acc`。**更本质:`@sum` 数据无关(可硬连线 in-network reduce-add),`@online_softmax` 的 `merge` 数据依赖(rescale 依赖运行期 `m`)⇒ reduce 节点须可编程跑 max→exp→scale-add、不能用纯 add 引擎——这正是 `cc.reduce` 的 `@` 必须挂可注册 monoid(§3.3.4)、而非硬连 `sum` 的根因。** 算力增量(`2d` 乘 + 标量 exp)在 decode 访存 bound 下被 `acc` 搬运(S0/NoC)掩盖、不上关键路径。**GPU 实证**:torch decode 的 split-kv combine(`flex_decoding.py:433-460` 一趟 rescale-sum;`flash_attn/flash_api.cpp:326-356` 开 `out_accum/softmax_lse_accum`)把各 split partial 落**全局内存** accum buffer 再起独立 combine kernel 读回——又一个 §3.4 的 GM workspace(全局内存累加 buffer);WSE 无 GM ⇒ 同一 `merge` 压成本节的 L1 reduce 树(无 GM workspace、无独立 combine pass)。
 

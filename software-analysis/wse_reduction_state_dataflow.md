@@ -1,7 +1,8 @@
 # `reduction_state` = online reduction monoid(在线归约 / 无 barrier 跨核合并 / reduce 树拓扑自由)
 
+> **历史存档**(不再维护、不作参考对象)。这是 reduction_state 抽象的一份早期独立深挖,自包含留底;要点已并入主文档 §3.3.4(`update`/`merge` 语义角色 · `finalize` 正交)与 `ffn-flash-ring-opus-code.md` §7.5(4 核 reduce 树走查),活跃讨论以那两处为准。
+
 > WSE 的架构硬约束"所有归约必须在线 / 流式"落成一个语言一等抽象:`reduction_state` 就是一个 **online reduction monoid**。本文证明跨核归约可由它 lowering 成**纯点对点 `write_notify` + 完成计数、全程无 barrier** 的 reduce 树。
-> 关联:主文档 §2.2(thesis)、§3.3.4–3.3.8(IR);v2 §0.5 / §7.3。
 
 名字里两个词钉死它的含义,后文不再解释:
 
@@ -242,14 +243,6 @@ o = wse.flash_attention(q, k, v)            # 内部就是 streaming_reduce(onli
 
 ---
 
-## 7. 开放问题
-
-1. **内置闭集 vs 可扩展——已定:开放注册。** 内置 `sum/max/online_softmax/rmsnorm` 覆盖第一/二优先级;性能专家可注册自定义 online reduction monoid(实现四个 operation),合法当且仅当 state 恒定、`merge` 标 `@associative`、四个 operation **纯本地**(不含 I/O、不引用别的核、不分配无界 state)。它是档2"声明式可结合归约",非命令式通信——能写"怎么合"、写不了"发给哪个核",跨核 lowering 归编译器。与"一套语言 + 递进旋钮、不要第二套低层语言"一致。
-2. **两遍流式算子(标准 softmax 完整分布、layernorm)——待定。** 需 stream 两次(pass1 求 `(m,l)`/norm,pass2 应用)。语言显式 `two_pass_stream`,还是编译器从 monoid 自动识别"需 finalize 后回扫"?attention 的 `(m,l,acc)` 是一遍的、不卡;RMSnorm 卡。
-3. **merge 树尾段重叠——建议先不做。** 最后一块 key 算完才能 `write_notify` 给父;靠后的核能否"分段提交"已稳定的部分状态?`m` 还会变、不能预发 acc。等 profile 出来再看。
-
----
-
-## 8. 一句话总结
+## 7. 一句话总结
 
 `reduction_state` 是一个 **online reduction monoid**:用四个 operation 把**在线归约、跨核无 barrier 合并、reduce 树拓扑自由**统一成一个抽象,并让"哪些算子合法"变成 verifier 规则。online softmax 实例化它后,跨核归约被证明是纯 `write_notify` + 完成计数的 KPN 树。

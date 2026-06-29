@@ -493,7 +493,7 @@ Flash 落三层界面**零新原语**:`online_softmax` 满配态 monoid + `ddf.s
 | **长 prefill** | seq=16K~1M | 爆 → streaming | 爆 | `shard<S>` + 环流(ring) | **不要**(ring 只 `update`) |
 | **decode** | KV=128K~1M | 不平方爆(`M` 固定 → 线性于 `Sk`;MLA `S=[128,Sk]`) | 爆(历史累积) | `shard<S>` | **要**(Q 复制,partial `merge`) |
 
-落点:**`S` 爆只触发单核 `update` 流式(= §2 Flash,零 `cc.*`);只有 `KV` 撑爆单核才 `shard<S>` 上跨核——且跨核再分两路:decode 的 per-core `partial` 上 `merge` 树(§3.4),prefill 的 KV 沿环只 `update`(ring 无 `merge`)。短 prefill 两者都不爆,KV 复制、切 Q 纯并行,退回 embarrassingly parallel、零跨核。** 所以"输入过大"这条触发线实质是 **`KV`(线性项)撑爆单核**,本节(场景三)正是它之后的处置;`S` 撑爆是上一节(场景二)的核内事,二者临界不同——这也呼应 `update`/`merge` 的分工(`update` 容量轴、`merge` 分布轴,见 `wse_reduction_state_dataflow.md` §1)。
+落点:**`S` 爆只触发单核 `update` 流式(= §2 Flash,零 `cc.*`);只有 `KV` 撑爆单核才 `shard<S>` 上跨核——且跨核再分两路:decode 的 per-core `partial` 上 `merge` 树(§3.4),prefill 的 KV 沿环只 `update`(ring 无 `merge`)。短 prefill 两者都不爆,KV 复制、切 Q 纯并行,退回 embarrassingly parallel、零跨核。** 所以"输入过大"这条触发线实质是 **`KV`(线性项)撑爆单核**,本节(场景三)正是它之后的处置;`S` 撑爆是上一节(场景二)的核内事,二者临界不同——这也呼应 `update`/`merge` 的分工(`update` 容量轴、`merge` 分布轴,见主文档 §3.3.4)。
 
 ### 3.1 业务场景:prefill,Q/K/V 整条大激活
 
@@ -852,7 +852,7 @@ if __name__ == "__main__":
 
 **两种藏法(关键:细粒度只为前者,别当默认)**:collective 藏法分两种——(a) **藏在它自己的消费者下**(`comm(seg)→compute(seg)`)⇒ **必须细粒度切**(上面这套);(b) **藏在独立工作下**(bulk collective ∥ 无关的 S0 权重流)⇒ **bulk 反而更好、不切**(省每 tile 的 setup,且硬化 NoC collective 在此最值)。**用哪种 = 有没有余量的独立流**:**decode** 是 S0(权重)bound、S2 微小(gather≈6KB ≪ w2 加载≈86KB)⇒ 用 **(b)** bulk 藏 S0(§1.4 B decode 默认、设计文档 §3.3.7);**prefill** 屋脊线翻面、S2 上关键路径、S0 无余量 ⇒ 用 **(a)** 切片/ring 叠消费者(§5)。**所以"颗粒两端夹"只在 (a) 适用;(b) 不进这个权衡。**
 
-**许可证 = `reduction_state` 的结合律(+交换律)。** 通信能任意打散、随到随合、不必凑齐顺序——根上是 `merge` 结合律给的:`on_arrive { reduce.merge }` 来一个合一个,`wait(counter,N)` 只数"到齐 N 个"、不关心到达**顺序**。没有结合律就得有序/凑齐 → 退回 barrier → 无法重叠;这把细粒度异步并发从调度技巧升成被 online reduction monoid 代数保证的语义(机制见 `wse_reduction_state_dataflow.md` §4)。
+**许可证 = `reduction_state` 的结合律(+交换律)。** 通信能任意打散、随到随合、不必凑齐顺序——根上是 `merge` 结合律给的:`on_arrive { reduce.merge }` 来一个合一个,`wait(counter,N)` 只数"到齐 N 个"、不关心到达**顺序**。没有结合律就得有序/凑齐 → 退回 barrier → 无法重叠;这把细粒度异步并发从调度技巧升成被 online reduction monoid 代数保证的语义(4 核 reduce 树走查见 §7.5)。
 
 **两点收紧(同步设计文档 §3.3.7,别过度承诺)**:① **source-tag ≠ counter**:`on_arrive` 若要**按源配权重**(FFN-B 按到达 inter 段配 `w2`、§1.4),底层 notify 必须带 `(src_id, seg_id, epoch)` 标签——裸 counter 只数"几个"、给不出"谁",`epoch` 防 persistent 复用 slot 污染;ring-attention 的 fold 对源均匀(只 masking 看段),按源配的是 FFN-B 这类。② **bitwise 确定性分两档**:"不关心到达顺序"对**合并值(数学)**与**固定二叉树**(每节点 2 入、fp `+`/online-softmax 2-路 merge **可交换** ⇒ bitwise)成立;但**按源到达序的 P-ary fold**(FFN-B `acc += h_j·w2_j` 按到达累加)因 fp **不结合**、括号化随到达序变 ⇒ **跨 run 不 bitwise 复现**——要复现则固定 drain 序(按 `src_id`)或留 per-source partial 走固定树。默认走到达序(正确 + 有界内存 + 满 overlap),要 bitwise 复现才付固定序代价。
 
@@ -1041,7 +1041,33 @@ sum(matmul 切 k):update: acc+=tile;  merge: a+b;  finalize: —
 
 **(3) reduce 树的机制 = 纯 notify 链,无 barrier**
 
-收缩轴切 K 核,每核算局部 state,沿编译器选的树(贴拓扑)两两 merge(具体三核 MLIR 略,4 核完整走查见 `wse_reduction_state_dataflow.md`):**每个 `wait` 只盯自己 counter、只被直接孩子累加,无关核不参与**;完成计数 ⇒ 到达顺序无关;依赖结构是树(真依赖)非栅栏,关键路径 `O(log K)`(256 核下 log₂256=8);merge 可结合 ⇒ 编译器随便搭树。**背压免费**(父给孩子留固定小 slot、buffer 复用点天然背压);**下游可融合**(partial 沿树冒泡时根可对已到达部分立即做下游)。**all-reduce(decode 默认)= 这棵 reduce 树 + 根 finalize 后沿同一棵树广播回各核**(再一程 `O(log K)`)得 `repl`;**reduce-scatter** 则 merge 时按 n 散开、各核只留一段、不广播回。两者共用这套无 barrier 完成计数机制,只差"要不要广播回"。
+收缩轴切 K 核,每核算局部 state,沿编译器选的树(贴拓扑)两两 merge(具体 4 核走查见下):**每个 `wait` 只盯自己 counter、只被直接孩子累加,无关核不参与**;完成计数 ⇒ 到达顺序无关;依赖结构是树(真依赖)非栅栏,关键路径 `O(log K)`(256 核下 log₂256=8);merge 可结合 ⇒ 编译器随便搭树。**背压免费**(父给孩子留固定小 slot、buffer 复用点天然背压);**下游可融合**(partial 沿树冒泡时根可对已到达部分立即做下游)。**all-reduce(decode 默认)= 这棵 reduce 树 + 根 finalize 后沿同一棵树广播回各核**(再一程 `O(log K)`)得 `repl`;**reduce-scatter** 则 merge 时按 n 散开、各核只留一段、不广播回。两者共用这套无 barrier 完成计数机制,只差"要不要广播回"。
+
+**先分清 `merge` 与 `cc.reduce` 两个层次**:`merge` 是 monoid 的一个 **operation**(纯算术、合两个 state、不涉通信、不涉拓扑);把 `merge` 沿 reduce 树铺开 + `write_notify`/完成计数 = **`cc.reduce`**(跨核 collective)。即 `merge` 是算术**零件**、`cc.reduce` 是把零件铺到拓扑的通信**框架**;K 核二叉树 = (K−1) 次 `merge` + (K−1) 段 `write_notify`。
+
+**4 核走查(二叉树 c0←c1、c2←c3、c0←c2,只根 finalize)**——逐核程序由 dataflow 图投影到每核**涌现**(非声明):
+
+```mlir
+// 叶 c1:只依赖自己的 stream,算完即发、不等任何人
+%S1 = ddf.stream axis=key ... reduce=@online_softmax(%Q1) { ... }
+ddf.move.write_notify %S1 -> core(c0).slot[1], incr core(c0).ctr0
+// 叶 c3:同理 write_notify %S3 -> core(c2).slot[1], incr core(c2).ctr2
+
+// 内部核 c2:既算自己,又收 c3,再转发
+%S2  = ddf.stream axis=key ... reduce=@online_softmax(%Q2) { ... }
+ddf.wait %ctr2, 1                                   // 只等 c3 这一个孩子(点对点)
+%S23 = ddf.reduce.merge @online_softmax, %S2, core.slot[1]
+ddf.move.write_notify %S23 -> core(c0).slot[2], incr core(c0).ctr0
+
+// 根核 c0:收两个孩子、合并、finalize
+%S0   = ddf.stream axis=key ... reduce=@online_softmax(%Q0) { ... }
+ddf.wait %ctr0, 2                                   // 等 S1(来自 c1)+ S23(来自 c2),任意顺序到达
+%S01  = ddf.reduce.merge @online_softmax, %S0,  core.slot[1]
+%S0123= ddf.reduce.merge @online_softmax, %S01, core.slot[2]
+%out  = ddf.reduce.finalize @online_softmax, %S0123   // 只有根 finalize
+```
+
+**为什么无 barrier**:① 每个 `wait` 只盯自己 counter、counter 只被该核直接孩子累加 ⇒ 无关核完全不参与(点对点、非全员到齐);② 完成计数 ⇒ 到达顺序无关(c1 早到、c2 晚到都行);③ 依赖结构是树(真依赖)非栅栏;④ `merge` 可结合 ⇒ 树编译器随便搭贴 mesh。**只有根核 finalize**——分母 `l` 要等全树合完才是全局值,中间核只 `merge`(= update/merge 不除、finalize 末端一次除的正交,在跨核这层的体现)。
 
 **(4) 成本:S2 能不能藏到 S0 之下**
 
