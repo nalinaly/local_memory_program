@@ -9,7 +9,7 @@
 >
 > **诚实边界**:完备性**只就上述空间 + monoid-可表达的归约**而言;**不**覆盖数据依赖的动态 dispatch(MoE top-k、稀疏选块)——正交第三类(控制流,非归约切轴),§8.5.2 已声明"机制已定、一期不下硅"。
 >
-> **可执行标准**:第一层能直接 `python` 跑、三场景数值各 == 参考(FFN A==B==朴素ref、Flash/Ring==dense);第二层 well-formed ddf MLIR;第三层**仿真实库**(AscendC Cmct Stream-K / `SoftmaxFlashV2` @ ops-transformer、pypto `pl.*` @ pypto-lib);Ring verifier 是能跑的检查器。**本文吸纳并取代 `ffn-opus-code.md` 与 `flash-ring-two-axes-opus-code.md`**。
+> **可执行标准**:第一层能直接 `python` 跑、三场景数值各 == 参考(FFN A==B==朴素ref、Flash/Ring==dense);第二层 well-formed ddf MLIR;第三层**仿真实库**(Stream-K 切 K GEMM / 在线-softmax flash 向量核、pypto `pl.*` @ pypto-lib);Ring verifier 是能跑的检查器。**本文吸纳并取代 `ffn-opus-code.md` 与 `flash-ring-two-axes-opus-code.md`**。
 >
 > **与 `wse_local_memory_programming_model.md` 的分工**:那份是**设计文档**(设计理念 / 原理 / 要求);本文是其**实现补充**——可执行四场景 + 完备性证明 + 完整 ddf 指令集规范(§7)+ DeepSeek capstone(§9)+ helion 对照。**设计理念与原理(为什么 `map + reduction_state` / 三层为什么这么分 / 设计要求)见主文档 §2 / §3**;本文持规范全本与可执行实现。
 
@@ -132,7 +132,7 @@ def partial(axis, op="sum"): return Placement("partial", axis=axis, op=op)
 class DTensor:
     def __init__(self, data, placement=None, storage="l1"):
         self.data = np.asarray(data); self.placement = placement or replicate(); self.storage = storage
-    def __matmul__(self, p):                              # 复用 @ 做"挂 placement 注解"(faithful to 主文档 §4.4.2)
+    def __matmul__(self, p):                              # 复用 @ 做"挂 placement 注解"(faithful to 主文档 §4.4)
         assert isinstance(p, Placement), "@ 之后只接 placement 注解"
         return DTensor(self.data, p, self.storage)
     @property
@@ -267,32 +267,27 @@ ddf.kernel.persistent @ffn_expert_B(%x:repl@l1, %w1/%w3:shard<inter>@ldram, %w2:
                    ddf.yield ddf.k.matmul %hs, %w2s { acc=%acc } }   // 收一片即算一片 + 载对应 w2
 ```
 
-**lowering + 第三层**:**collective 落硅由 cost model 按 regime 选**——decode = **bulk 硬件 collective**(`DdfHwAllgather`,映射 NoC multicast 引擎、藏 S0 下;**硬化 NoC 在此最值**:O(log P) 做掉小而延迟敏感的 gather、还把 PE 解放去啃权重流);prefill = **tiled/ring**(`DdfRingSend/Wait` 最近邻带宽最优,或广播形才 tiled-HW)。两者都是 **runtime ABI hook、非 tile 指令** ⇒ **到第三层 `allgather` 作为 op 消失**,只剩单核 `BlockMmad`(本片 × 本核 w2 列)+ 收发 hook(§3.4"第三层永远单核")。**L2 不变**:都是一个 `cc.allgather { async }`,bulk-vs-tiled 是 lowering 的事。 **source-tag(prefill 必需)**:prefill 的 per-segment 收发**不是裸 counter**——down-proj 要按到达的 inter 段 `j` 去配 `w2[hidden, inter_j]`(上面 `^slice(%hs,%acc)` 的 `%slice` 就是这个段标签),所以底层 notify 必须带 `(src_id, seg_id, epoch)`:counter 只数"来了几个"、给不出"哪段",而按源配权重必须知道是哪段;`epoch` 防 persistent kernel 跨 token 复用 slot 时旧 notify 污染新轮。完整四点(source-tag / fold contract / ring 投递 / bitwise)见设计文档 §3.3.7「数据驱动 allgather」。
+**lowering + 第三层**:**collective 落硅由 cost model 按 regime 选**——decode = **bulk 硬件 collective**(`DdfHwAllgather`,映射 NoC multicast 引擎、藏 S0 下;**硬化 NoC 在此最值**:O(log P) 做掉小而延迟敏感的 gather、还把 PE 解放去啃权重流);prefill = **tiled/ring**(`DdfRingSend/Wait` 最近邻带宽最优,或广播形才 tiled-HW)。两者都是 **runtime ABI hook、非 tile 指令** ⇒ **到第三层 `allgather` 作为 op 消失**,只剩单核 `block_mmad`(本片 × 本核 w2 列)+ 收发 hook(主文档 §3.4"第三层永远单核")。**L2 不变**:都是一个 `cc.allgather { async }`,bulk-vs-tiled 是 lowering 的事。 **source-tag(prefill 必需)**:prefill 的 per-segment 收发**不是裸 counter**——down-proj 要按到达的 inter 段 `j` 去配 `w2[hidden, inter_j]`(上面 `^slice(%hs,%acc)` 的 `%slice` 就是这个段标签),所以底层 notify 必须带 `(src_id, seg_id, epoch)`:counter 只数"来了几个"、给不出"哪段",而按源配权重必须知道是哪段;`epoch` 防 persistent kernel 跨 token 复用 slot 时旧 notify 污染新轮。完整四点(source-tag / fold contract / ring 投递 / bitwise)见设计文档 §3.3.7「数据驱动 allgather」。
 
 **对照 A**:A=末端 `cc.reduce`、B=前端 `cc.allgather`,**decode 下两者都藏进 S0**(A 藏下段 S0、B 藏 w2 加载 S0)、都不切;**prefill 下两者才上关键路径**,切自由轴软流水(A reduce-scatter chunk、B gather slice / ring)。**decode 默认仍是 A**(1 次 collective、搬小结果 7168;B 要 2 次)。**B↔Ring 同构是 prefill 变体的事**(都 ring-forward 流式、只 monoid `@sum`↔`@online_softmax`,§6.2)。
 
-### 1.5 第三层 · tile IR(`BlockMmad` / `KernelMatmulStreamK`+自定义 epilogue / SwiGLU)
+### 1.5 第三层 · tile IR(对接 CATLASS / AscendC 等价件,符号名示意、不逐字绑定)
 
-第三层永远单核、降现成核内 tile 库(§3.4),不新造。三层分工的例证:Stream-K 的跨块 partial 合并,普通设备走 `workspaceGlobal_`(全局内存);**WSE 无全局内存 ⇒ partial 落点原地迁到 L1 + 触发第二层 `cc.reduce` 的 ddf counter**。
+第三层永远单核、降现成核内 tile 库(主文档 §3.4),不新造。三层分工的例证:Stream-K 的跨块 partial 合并,普通设备走 GM workspace(全局内存);**WSE 无全局内存 ⇒ partial 落点原地迁到 L1 + 触发第二层 `cc.reduce` 的 ddf counter**。
 
-```cpp
-// w1/w3(split-n):Cmct BlockMmad,无跨块 partial,直接出本核 inter 段。
-// w2(split-k):KernelMatmulStreamK + 自定义 epilogue —— partial 从 workspace 迁到 L1、触发跨核 reduce。
-template <class ProblemShape, class ElementAcc>
-struct BlockEpilogueStreamKToL1 {                         // 取代 ops-nn 写 GlobalTensor workspace 的 BlockEpilogueStreamK
-    static constexpr uint32_t FINAL_ACCUMULATION = 3;
-    __aicore__ inline void operator()(
-        AscendC::LocalTensor<ElementAcc> ypL1,           // ★ L1 partial 累加器(取代 GlobalTensor workspace)
-        AscendC::LocalTensor<ElementAcc> blockAcc, uint32_t unitflag, DdfCounter ddfCtr) {
-        AscendC::Add(ypL1, ypL1, blockAcc, ProblemShape::N);          // 核内跨 K-block 累加
-        if (unitflag == FINAL_ACCUMULATION) DdfNotifyReady(ddfCtr);   // ★ 整段 k 完 → 触发 cc.reduce 的 leaf write_notify
-    }
-};
-// SwiGLU 降 AscendC 向量 kernel(对照 activation/swi_glu/op_kernel/arch35/swi_glu_bf16.hpp):clamp Min/Max + silu(Muls→Exp→sigmoid→Mul) + ×up + ×route_w。
-// 策略 B 的第三层(随 regime,L2 同一 cc.allgather):decode = w2 BlockMmad + bulk DdfHwAllgather(NoC collective 引擎、藏 w2 加载 S0 下);prefill = DdfRingSend/DdfRingWait 环编排(= §3.5 Ring 同款,写槽≠算槽:S2 发段∥收段、S0 载 w2、S1 累加);w1/w3+SwiGLU 两 regime 逐字共用。
+```text
+// w1/w3(split-n):block_mmad,无跨块 partial,直接出本核 inter 段。
+// w2(split-k):stream_k_matmul + 自定义 epilogue —— partial 从 workspace 迁到 L1、触发跨核 reduce。
+// stream_k_epilogue_to_l1:取代写 GM workspace 的 stream_k_epilogue,partial 落 L1 累加器
+stream_k_epilogue_to_l1(yp_l1, block_acc, unitflag, ddf_ctr):
+    FINAL_ACCUMULATION = 3
+    add(yp_l1, yp_l1, block_acc, N)                       // ★ L1 partial 累加器(取代 GM workspace);核内跨 K-block 累加
+    if unitflag == FINAL_ACCUMULATION: DdfNotifyReady(ddf_ctr)   // ★ 整段 k 完 → 触发 cc.reduce 的 leaf write_notify
+// SwiGLU 降 SwiGLU 向量核:clamp min/max + silu(mul→exp→sigmoid→mul) + ×up + ×route_w。
+// 策略 B 的第三层(随 regime,L2 同一 cc.allgather):decode = w2 block_mmad + bulk DdfHwAllgather(NoC collective 引擎、藏 w2 加载 S0 下);prefill = DdfRingSend/DdfRingWait 环编排(= §3.5 Ring 同款,写槽≠算槽:S2 发段∥收段、S0 载 w2、S1 累加);w1/w3+SwiGLU 两 regime 逐字共用。
 ```
 
-**核内双缓冲(S0:权重流)**:w1/w3/w2 的 `local_dram→L1` tile 搬运走同款 `TQue<·,BUFFER_NUM=2>` ping-pong(对照主文档 §4.4.2 真码 `TQue<VECIN,2> inQueueA/inQueueB`)——MTE 载第 i+1 个权重 tile(**S0**)∥ Cube 算第 i 个(**S1**)。FFN 的 S0 就是权重流(场景一 = 权重过大),双缓冲是它打满 S0 屋脊线的关键;Stream-K 切 K 的 `L0 ping-pong`(§3.4)是同一纪律落在 L0C 累加器上。完整 ping-pong 写法见 §2.5(`BUFFER_NUM=2` + `CopyIn`/`Compute` 生产-消费)。
+**核内双缓冲(S0:权重流)**:w1/w3/w2 的 `local_dram→L1` tile 搬运走同款通用双缓冲队列 `dbuf<depth=BUFFER_NUM=2>` ping-pong(对照 §2.5 通用双缓冲队列写法)——MTE 载第 i+1 个权重 tile(**S0**)∥ Cube 算第 i 个(**S1**)。FFN 的 S0 就是权重流(场景一 = 权重过大),双缓冲是它打满 S0 屋脊线的关键;Stream-K 切 K 的 `L0 ping-pong`(主文档 §3.4)是同一纪律落在 L0C 累加器上。完整 ping-pong 写法见 §2.5(`BUFFER_NUM=2` + `copy_in`/`compute` 生产-消费)。
 
 ### 1.6 A/B 抉择 + 完备性小结(场景一)
 
@@ -391,7 +386,7 @@ ddf.kernel.persistent @flash_decode(%Q:repl@l1, %K/%V:shard<0:S>@ldram) -> (repl
   %O = ddf.reduce.finalize @online_softmax, %st          // O = acc / l
   ddf.return %O
 }
-// ★ 完备性证据(零新原语):整核【没有一条 cc.*】—— 容量轴纯态、数据不动(对照 softmax_v2 单核 recompute)。
+// ★ 完备性证据(零新原语):整核【没有一条 cc.*】—— 容量轴纯态、数据不动(对照在线-softmax 单核 recompute 向量核)。
 ```
 
 ### 2.5 第三层 · tile IR(helion→pypto 真实链 + pypto/AscendC 面)
@@ -433,38 +428,35 @@ def flash_decode(q, k, v, o, scale, KV_TILE):
     o[:] = pl.row_expand_div(o_state.acc, o_state.l)             # finalize
 ```
 
-```cpp
-// AscendC 面(仿 fia_block_vec_nonquant_mla.h):①buffer 切分(for loop 沿 Sk 流块,分数只存 [M,Skb])②online-softmax(running max/sum 显式 in→out + 累加器 rescale)。
-for (uint32_t loop = 0; loop < info.sInnerLoops; ++loop) {       // ①切 reduction 轴
-    CopyKvBlockGm2L1(Kc, Vc, loop);  BlockMmad(sUb, Q, Kb, true);  Muls(sUb, sUb, scale);
-    SoftmaxFlashV2<T,true,true,false,false,CFG>(sUb, sumUb[cur], maxUb[cur], sUb, expUb[cur],
-                   first?defSum:sumUb[prev], first?defMax:maxUb[prev], tmp, t, srcShape);   // ②在线 m/l
-    RescaleAccByExp(accUb, expUb[cur]);  BlockMmad(accUb, sUb, Vb, /*acc=*/true);            // acc rescale + PV
-}   // 不藏在库里的开手写版见 block_epilogue_online_softmax.hpp(BlockReduceMax→gm, dm=exp(Δgm), BlockReduceSum→gl)。
+```text
+// 向量核面(flash-attention 向量核):①buffer 切分(for loop 沿 Sk 流块,分数只存 [M,Skb])②online-softmax(running max/sum 显式 in→out + 累加器 rescale)。
+for loop in 0 .. s_inner_loops:                                  // ①切 reduction 轴
+    copy_kv_dram_l1(Kc, Vc, loop);  mma(s_ub, Q, Kb);  mul(s_ub, s_ub, scale)
+    online_softmax_flash(s_ub, sum_ub[cur], max_ub[cur], s_ub, exp_ub[cur],
+                         first?def_sum:sum_ub[prev], first?def_max:max_ub[prev]);   // ②在线 m/l
+    rescale_acc_by_exp(acc_ub, exp_ub[cur]);  mma(acc_ub, s_ub, Vb, acc=true)       // acc rescale + PV
+// 不藏在库里的手写版见 block-sparse online-softmax epilogue(block_reduce_max→gm, dm=exp(Δgm), block_reduce_sum→gl)。
 ```
 
-**核内双缓冲(S0∥S1)摊开 = §6.4 通则在单核的落地**(上面 `CopyKvBlockGm2L1` / `pl.pipeline(stage=2)` 一句话的展开;对照真码 `attention/attention_update/op_kernel/decode_update.h` 的 `BUFFER_NUM=2` + `Process(){CopyIn;Compute;CopyOut}`):
+**核内双缓冲(S0∥S1)摊开 = §6.4 通则在单核的落地**(上面 `copy_kv_dram_l1` / `pl.pipeline(stage=2)` 一句话的展开;对照通用双缓冲队列的 `BUFFER_NUM=2` + `process(){copy_in;compute;copy_out}`):
 
-```cpp
-// AscendC:双缓冲 = TQue 深度 2 + CopyIn(产)/Compute(耗) 分段;框架据深度自动让 CopyIn(j+1) 叠 Compute(j)
-static constexpr uint32_t BUFFER_NUM = 2;                          // ★ 深度 2 = ping-pong(decode_update.h 同款)
-TQue<TPosition::A1, BUFFER_NUM> inQueueK, inQueueV;                // KV 块 L1 入队(MTE→L1,喂 Cube)
-pipe.InitBuffer(inQueueK, BUFFER_NUM, KV_TILE*d*sizeof(T));  pipe.InitBuffer(inQueueV, BUFFER_NUM, KV_TILE*dv*sizeof(T));
-__aicore__ inline void Process() {
-    for (uint32_t j = 0; j < sInnerLoops; ++j) { CopyIn(j); Compute(j); }   // 切 reduction 轴 Sk;深度2 ⇒ 流水
-}
-__aicore__ inline void CopyIn(uint32_t j) {                        // —— S0 生产者(MTE 引擎)
-    LocalTensor<T> kb = inQueueK.AllocTensor<T>();  LocalTensor<T> vb = inQueueV.AllocTensor<T>();
-    DataCopy(kb, kGm[j*KV_TILE*d], KV_TILE*d);  DataCopy(vb, vGm[j*KV_TILE*dv], KV_TILE*dv);   // local_dram→L1
-    inQueueK.EnQue(kb);  inQueueV.EnQue(vb);                       // 入队 ⇒ 本块就绪,下块可同时往另一 buffer 搬
-}
-__aicore__ inline void Compute(uint32_t j) {                      // —— S1 消费者(Cube+Vector),与下一轮 CopyIn 并发
-    LocalTensor<T> kb = inQueueK.DeQue<T>();  LocalTensor<T> vb = inQueueV.DeQue<T>();
-    BlockMmad(sUb, Q, kb, true);  Muls(sUb, sUb, scale);
-    SoftmaxFlashV2<T,true,true,false,false,CFG>(sUb, sumUb[cur], maxUb[cur], sUb, expUb[cur], /*prev m/l*/...);  // 在线 m/l
-    RescaleAccByExp(accUb, expUb[cur]);  BlockMmad(accUb, sUb, vb, /*acc=*/true);
-    inQueueK.FreeTensor(kb);  inQueueV.FreeTensor(vb);            // 释放 ⇒ buffer 回收给后续块
-}
+```text
+// 通用双缓冲:深度 2 队列 + copy_in(产)/compute(耗) 分段;框架据深度自动让 copy_in(j+1) 叠 compute(j)
+BUFFER_NUM = 2                                                // ★ 深度 2 = ping-pong
+dbuf<depth=BUFFER_NUM> in_k, in_v                            // KV 块 L1 入队(MTE→L1,喂 Cube)
+init_buf(in_k, BUFFER_NUM, KV_TILE*d*sizeof(T));  init_buf(in_v, BUFFER_NUM, KV_TILE*dv*sizeof(T))
+process():
+    for j in 0 .. s_inner_loops:  copy_in(j); compute(j)     // 切 reduction 轴 Sk;深度2 ⇒ 流水
+copy_in(j):                                                  // —— S0 生产者(MTE 引擎)
+    kb = alloc(in_k);  vb = alloc(in_v)                      // tile L1 槽
+    dma_copy(kb, k_dram[j*KV_TILE*d], KV_TILE*d);  dma_copy(vb, v_dram[j*KV_TILE*dv], KV_TILE*dv)   // local_dram→L1
+    enqueue(in_k, kb);  enqueue(in_v, vb)                    // 入队 ⇒ 本块就绪,下块可同时往另一 buffer 搬
+compute(j):                                                  // —— S1 消费者(Cube+Vector),与下一轮 copy_in 并发
+    kb = dequeue(in_k);  vb = dequeue(in_v)
+    mma(s_ub, Q, kb);  mul(s_ub, s_ub, scale)
+    online_softmax_flash(s_ub, sum_ub[cur], max_ub[cur], s_ub, exp_ub[cur], /*prev m/l*/...)   // 在线 m/l
+    rescale_acc_by_exp(acc_ub, exp_ub[cur]);  mma(acc_ub, s_ub, vb, acc=true)
+    free(in_k, kb);  free(in_v, vb)                          // 释放 ⇒ buffer 回收给后续块
 ```
 
 ```python
@@ -476,11 +468,11 @@ for blk in pl.pipeline(pl.cdiv(SK, KV_TILE), stage=2):   # stage=2 ⇒ load(blk+
     # ... row_max / row_expand_sub / exp / row_sum / merge_online(o_state, ...)
 ```
 
-**要点**:双缓冲不是手写"搬一半算一半",是 `BUFFER_NUM=2` / `stage=2` 这个**深度声明** + `EnQue/DeQue`(或 pipeline 的 stage 切分)这套**生产-消费纪律**——编译器/框架据此合成 ping-pong,让 MTE 搬第 j+1 块(S0)与 Cube/Vector 算第 j 块(S1)真并发。这正是 §6.4「第三层只剩核内 ping-pong、落成一个缓冲深度指令」的具体形态;**跨核那层(S2)不在这里、在第二层 ddf**(§2.4 的 `ddf.move.dram_to_l1`/无 `cc.*`)。
+**要点**:双缓冲不是手写"搬一半算一半",是 `BUFFER_NUM=2` / `stage=2` 这个**深度声明** + `enqueue/dequeue`(或 pipeline 的 stage 切分)这套**生产-消费纪律**——编译器/框架据此合成 ping-pong,让 MTE 搬第 j+1 块(S0)与 Cube/Vector 算第 j 块(S1)真并发。这正是 §6.4「第三层只剩核内 ping-pong、落成一个缓冲深度指令」的具体形态;**跨核那层(S2)不在这里、在第二层 ddf**(§2.4 的 `ddf.move.dram_to_l1`/无 `cc.*`)。
 
 ### 2.6 完备性小结(场景二)
 
-Flash 落三层界面**零新原语**:`online_softmax` 满配态 monoid + `ddf.stream`(§2.4 容量行)+ 真实 `SoftmaxFlashV2`/`qk_pv`;**容量轴纯态、只点亮 `update`、全程无 `cc.*`**。
+Flash 落三层界面**零新原语**:`online_softmax` 满配态 monoid + `ddf.stream`(§2.4 容量行)+ 真实在线-softmax flash 向量核 / `qk_pv`;**容量轴纯态、只点亮 `update`、全程无 `cc.*`**。
 
 ---
 
@@ -509,7 +501,7 @@ prefill 一次处理整条 prompt:Q、K、V 都是 `[S,d]` 大张量,**Q 也大�
 
 ### 3.2 溢出推导:切 seqlen 轴 + 为何环非 all-to-all + 嵌套
 
-四条路里 **ring 最优**(§6.4):all-gather KV 不可行;merge 树有广播热点;**all-to-all(Ulysses)对 MLA 死路**(`num_kv_heads=1`,无 head 可切);**ring 纯最近邻、贴 mesh、comm 藏 compute 下**。**嵌套(完备性脊)**:每核每轮"对到达 KV 段做 online-softmax update"——**这一步就是 Flash**。所以 **Ring = 外层沿 S 跨核分片(分布轴)+ 内层每核每轮跑 Flash(容量轴)**;`Flash ⊂ Ring`(P=1 退化)。**长上下文 prefill = 中间值与输入同时溢出 = Ring 内嵌 Flash**。
+四条路里 **ring 最优**(主文档 §6.4):all-gather KV 不可行;merge 树有广播热点;**all-to-all(Ulysses)对 MLA 死路**(`num_kv_heads=1`,无 head 可切);**ring 纯最近邻、贴 mesh、comm 藏 compute 下**。**嵌套(完备性脊)**:每核每轮"对到达 KV 段做 online-softmax update"——**这一步就是 Flash**。所以 **Ring = 外层沿 S 跨核分片(分布轴)+ 内层每核每轮跑 Flash(容量轴)**;`Flash ⊂ Ring`(P=1 退化)。**长上下文 prefill = 中间值与输入同时溢出 = Ring 内嵌 Flash**。
 
 ### 3.3 第一层 · WSE 用户 DSL(裸 ring 参考 + 一个注解对翻成 Ring)
 
@@ -626,7 +618,7 @@ def verify_ring(P, slots, rounds_finite, nearest_neighbor, same_round_kv=False):
 
 | 第三层角色 | Flash(`wse.stream`) | Ring(`wse.ring`) |
 |---|---|---|
-| **per-core 在线核** | pypto `qk_pv` / AscendC `SoftmaxFlashV2`+`BlockMmad` | **同左,一字不改** |
+| **per-core 在线核** | pypto `qk_pv` / 在线-softmax flash 向量核 + 块 GEMM tile | **同左,一字不改** |
 | **外层循环** | Sk 流式 `pl.pipeline(cdiv(Sk,KV_TILE))` / `for loop<sInnerLoops` | 核环 `pl.pipeline(P)` / `for r<P`+`DdfRingSend/Wait` |
 | **双缓冲源** | KV 块 DRAM→L1 ping-pong | KV 段环槽(写槽 `nxt`≠算槽 `cur`) |
 | **数据移动** | 无跨核(**S0**) | 邻居环 `write_notify`/`DdfRingSend`(**S2**) |
@@ -637,18 +629,18 @@ per-core 就是 §2.5 的 Flash 在线核**原样复用**,外层套双缓冲环(
 
 ```cpp
 // 外层:ring 段双槽(写槽≠算槽)—— 第二个深度-2 缓冲,包住内层 §2.5 的 KV 双缓冲
-LocalTensor<T> kvSlot[2];                                  // 本核当前段 + 邻居即将送来的下一段
+tile kvSlot[2];                                           // 本核当前段 + 邻居即将送来的下一段
 for (uint32_t r = 0; r < P; ++r) {
     uint32_t cur = r & 1, nxt = (r + 1) & 1;
     DdfRingSend(kvSlot[cur], next_neighbor, /*slot=*/nxt, /*incr*/ nbr_ctr);  // ★ S2:产出即发,写邻居 nxt 槽
-    FlashUpdateInner(st, Q_local, kvSlot[cur]);            // ★ S0+S1:对 cur 段跑 §2.5 内层 Flash(内部仍 TQue<,2> KV)
+    FlashUpdateInner(st, Q_local, kvSlot[cur]);            // ★ S0+S1:对 cur 段跑 §2.5 内层 Flash(内部仍 dbuf<depth=2> KV)
     DdfRingWait(my_ctr, 1);                                // 等邻居把本核 nxt 槽写满(异步完成计数,非顺序栅栏)
 }   // 写 nxt(S2)∥ 算 cur(S0/S1 内层 Flash)⇒ 三流水重叠;P 轮后 finalize = acc / l
 ```
 
 注:`DdfRingSend/Wait` 是第二层 ddf 的 runtime ABI hook(P2 边界,下方),此处只为显形**外层环槽 = 第二个 depth-2 缓冲**;真正的跨核环流语义在第二层 `ddf.ring`(§3.4),第三层本体仍是 `FlashUpdateInner` 这个单核在线核。**所以 Ring 的并发是两级 ping-pong 嵌套:外层 S2 环槽(分布)× 内层 S0/S1 KV 队列(容量)——恰是 §6.4 四场景表里 Ring「全三流」的硅上写法。**
 
-> **层级边界(P2)**:第三层 tile IR 本体 = **单核 compute tile**(`FlashUpdate`/`BlockMmad`/SwiGLU);`DdfRingSend/Wait`、`DdfNotifyReady` **不是 tile-IR 指令,而是第二层 ddf lowering 的 runtime ABI hook**(persistent megakernel 调它们做跨核搬运;FFN-B 的 gather 与 Ring 同走 `DdfRingSend`,§1.5)。它们出现在第三层只因 WSE 把整层融成一个 persistent kernel、orchestration 与 compute 物理同核;**跨核逻辑仍只活在第二层**,基准 §3.4 的"第三层永远单核"不破。
+> **层级边界(P2)**:第三层 tile IR 本体 = **单核 compute tile**(`FlashUpdate`/`block_mmad`/SwiGLU);`DdfRingSend/Wait`、`DdfNotifyReady` **不是 tile-IR 指令,而是第二层 ddf lowering 的 runtime ABI hook**(persistent megakernel 调它们做跨核搬运;FFN-B 的 gather 与 Ring 同走 `DdfRingSend`,§1.5)。它们出现在第三层只因 WSE 把整层融成一个 persistent kernel、orchestration 与 compute 物理同核;**跨核逻辑仍只活在第二层**,基准 §3.4 的"第三层永远单核"不破。
 
 ### 3.6 完备性小结(场景三)
 
@@ -729,7 +721,7 @@ decode 的根是 **reuse=1**(每权重字节每 token 只用一次)⇒ bound 在
 
 对 FFN/投影,激活 `[M,hidden]` 的 M 是 batch、seq、还是 batch×seq **无区别**——每个 token 行独立穿过权重。把 §1 decode 的 GEMV 还原成它本就该是的 **GEMM**:
 
-- **沿 M tile 进 L1**:外层流权重 tile(S0),内层让常驻 M-block 穿过累加(§1 的 `BlockMmad` L1/L0 blocking 本就这么做,M=1 才退化 GEMV)。权重每字节复用 M_block 次 ⇒ S0 per-token 降 M×;M>1 喂满 systolic array(消掉 decode GEMV 的空间浪费)。
+- **沿 M tile 进 L1**:外层流权重 tile(S0),内层让常驻 M-block 穿过累加(§1 的 `block_mmad` L1/L0 blocking 本就这么做,M=1 才退化 GEMV)。权重每字节复用 M_block 次 ⇒ S0 per-token 降 M×;M>1 喂满 systolic array(消掉 decode GEMV 的空间浪费)。
 - **放置结构不变**:保留 §1 的 TP 权重 shard + 末端 `cc.reduce`(`@sum` 退化态);**M 是纯并行轴、不产生新的跨核 partial**,reduce 对象从 `[1,N]` 变 `[M_block,N]`、树照旧。
 - **跨核形态 = compute-shift(Cannon)**:共享操作数沿核环最近邻循环移位、不复制、partial 原地累加(`√P×√P` mesh 上 skew + `2√P−2` 次移位,纯最近邻、比广播/SUMMA 低 O(log P) 延迟,贴 2D mesh)。这正是 **FFN-B 的"绕环搬大中间量"(§1 split-n / `cc.allgather` ring-forward)在大激活下的主场**——reuse 摊得起环移延迟。
 
@@ -751,7 +743,7 @@ decode 的根是 **reuse=1**(每权重字节每 token 只用一次)⇒ bound 在
 
 V4 长 seq **不是教科书 dense attention**(据本仓 `deepseekV4-inference/`,逐算子归位见 §9):
 
-- **MLA + 稀疏**:KV 压成单 512-d latent,每层只 attend **top-1152**(window 128 + 压缩/选中 1024)。`sparse_attn` 已是 FlashAttention 式 online-softmax + 只 gather 选中行 + sink ⇒ **注意力计算不随 S² 爆**,长 S 下每 query 仍只算 ~1152 个 key ⇒ **dense ring 的"每 Q 见全 KV"大半消解**。
+- **MLA + 稀疏**:MLA 把每 token KV 投成单 512-d latent(`wkv`,1 共享 KV 头);Compressor 再把 ratio 个 latent 门控池化成 1 压缩块(降条目数、非维度)。每层只 attend **top-1152**(window 128 + 压缩/选中 1024)。`sparse_attn` 已是 FlashAttention 式 online-softmax + 只 gather 选中行 + sink ⇒ **注意力计算不随 S² 爆**,长 S 下每 query 仍只算 ~1152 个 key ⇒ **dense ring 的"每 Q 见全 KV"大半消解**。
 - **确有 prefill 路径,但无 chunked prefill、无任何 seq/context parallel**:`forward` 按 `start_pos==0` 分支、`generate.py` 一次性灌整 prompt、MP=8 纯 TP(只切 head/expert/vocab),**全序列在每 rank 整算** ⇒ ring 是 **WSE 借 local DRAM 在片上自做 prefill 的方案、不在 V4 reference 里**(同 §9.2 场景三的诚实标注)。
 
 所以 V4 长 seq 真痛点**不在 ring 本身(§3 已解),而在**:① **容量 / S0**(压缩 KV / indexer cache 随 S 线性涨,ratio=4 一层可达 `[262272,512]≈268MB`,沿 S/压缩块 shard 到各核 local DRAM);② **S2 升为一等约束**(prefill 下 S2 藏不进 S0,naive SPMD 阻塞 reduce 吃 ~49% NoC ⇒ 必须 §3 的 ring 重叠 + dimension-ordered tile-to-core);③ **ring 真正服务面** = prefill 阶段**构建压缩表征**(Compressor 对全 S 池化、indexer 对全压缩 cache 打分)这些"必须扫全 S"的步骤,选中后的 1152 是 sparse-gather 后的小密集块。
@@ -771,7 +763,7 @@ V4 长 seq **不是教科书 dense attention**(据本仓 `deepseekV4-inference/`
 
 | 层 / 机制 | prefill 支持度 | 增量 |
 |---|---|---|
-| **第三层 tile IR** | **天然支持、甚至更适配** | Cmct GEMM 本就是 M>1(decode M=1 才退化);`sparse_attn` 已在(§9)。**无改动** |
+| **第三层 tile IR** | **天然支持、甚至更适配** | 核内 tile GEMM 本就是 M>1(decode M=1 才退化);`sparse_attn` 已在(§9)。**无改动** |
 | **第一层 DSL** | 基本支持 | 激活多一根 M(batch/seq)轴;placement 代数(DTensor)本就能切任意轴，只需把 **M 轴 shard 列成一等放置**;online-softmax monoid 已注册。**小扩展** |
 | **第二层 ddf IR** | 大体支持,缺一种拓扑 | `stream`/完成计数/`on_arrive`/send-as-produced 全 carry over;**唯缺最近邻"环"** ⇒ **真改①:`ddf.ring`**(§3.4，但只是组合既有 `write_notify`+`on_arrive`+`update`,非新机制) |
 | **Verifier** | **被 ring 触发、要打补丁** | 规则 8 要无环、ring 折叠图就是环 ⇒ **真改②**:判定对象换**按轮展开图** + 双缓冲/有限/最近邻三条件(§3.4，= systolic/Cannon 死锁自由) |
@@ -956,7 +948,7 @@ if __name__ == "__main__":
 
 > `batch_bcast` / `batch_store_slice` 是对外 I/O 边界原语;**decode 计算模型假设输入 / 输出已在 L1,这两条先不用**,保留供将来显式建模 I/O 边界。`move.dram_to_l1` 的"多 outstanding、与计算并发"是 S0∥S1 重叠的实现;FFN / Flash / Ring 的 stream 体里它与 `k.matmul` 交织预取(具体见 §1.4 / §2.4 / §3.4 循环体)。
 
-**(2) `ddf.k.*`(Compute,map,降第三层,输出恒 `l1`)**:`k.matmul`(可带 `dequant=` / `acc=`)、`k.act/ew/add/max/exp/sub/mul/div/rowmax/rowsum/rsqrt/clamp/scale/epilogue`。**两类 k 累加分清**:核内 k 累加(`k.matmul acc=`,本核那段 k、不出核、无通信,= 第三层 CATLASS L0 累加)vs 跨核 k 累加(k 切多核、每核只得 partial、核间再合,= `ddf.cc.reduce` §7.5)。降第三层对照见 §1.5 / §2.5。
+**(2) `ddf.k.*`(Compute,map,降第三层,输出恒 `l1`)**:`k.matmul`(可带 `dequant=` / `acc=`)、`k.act/ew/add/max/exp/sub/mul/div/rowmax/rowsum/rsqrt/clamp/scale/epilogue`。**两类 k 累加分清**:核内 k 累加(`k.matmul acc=`,本核那段 k、不出核、无通信,= 第三层核内 tile GEMM 库的 L0 累加)vs 跨核 k 累加(k 切多核、每核只得 partial、核间再合,= `ddf.cc.reduce` §7.5)。降第三层对照见 §1.5 / §2.5。
 
 **(3) `ddf.cc.*`(Cross-core collective,§7.5 专讲)**:`cc.reduce`(算术 combine,`partial→repl` 为 all-reduce / `→shard<n>` 为 reduce-scatter)、`cc.allgather`(移动 combine,`shard→repl`;可带 `{async}` + lowering 到 `stream<slice:axis>`)、`cc.broadcast`(分发,`*→repl`)。具体落点:FFN 的 `cc.reduce`(A)/ `cc.allgather`(B)见 §1.4,decode 全层三处 `cc.reduce` 走查见 §7.5(6)。
 
@@ -1022,7 +1014,7 @@ sum(matmul 切 k):update: acc+=tile;  merge: a+b;  finalize: —
 | **k(收缩轴)** | `partial<n>` | `partial<k,add>` | **sum**(reduction_state 退化态) | weight 流入 + partial 沿 notify 树流出 | FFN down(收缩 inter) |
 | m(batch) | Y 完整行段 | `shard<m>` | 无 | 单 token m=1,不适用 | — |
 
-**"allgather 与后续计算并发"的真身 = streaming reduce + 下游 fuse,不是 allgather-then-barrier**:down 切 k 后每核有 `partial<k>[n]`,沿 notify 树边到边合、根可对已到部分立即喂下游。**解析成什么 placement 由消费者定**(§7.5(2)):decode 残差流要 repl ⇒ all-reduce→repl;大张量 / 下游本就 sharded ⇒ reduce-scatter→shard。两者都不是"先 allgather 全量再 barrier"。第三层 split-k 对照(CATLASS `SplitkReduceAdd` 的 workspace 累加在 WSE 无 global memory ⇒ 迁到第二层 `cc.reduce` 跨核 notify 树)见 §1.5。
+**"allgather 与后续计算并发"的真身 = streaming reduce + 下游 fuse,不是 allgather-then-barrier**:down 切 k 后每核有 `partial<k>[n]`,沿 notify 树边到边合、根可对已到部分立即喂下游。**解析成什么 placement 由消费者定**(§7.5(2)):decode 残差流要 repl ⇒ all-reduce→repl;大张量 / 下游本就 sharded ⇒ reduce-scatter→shard。两者都不是"先 allgather 全量再 barrier"。第三层 split-k 对照(`splitk_reduce_add`(split-k reduce-add)的 workspace 累加在 WSE 无 global memory ⇒ 迁到第二层 `cc.reduce` 跨核 notify 树)见 §1.5。
 
 ### 7.5 核间通信(放置 / 切分引入)
 
@@ -1087,8 +1079,10 @@ sum(matmul 切 k):update: acc+=tile;  merge: a+b;  finalize: —
 5. carried state L1 驻留,不可被 double-buffer 轮换。
 6. **完成计数配平**:每个 `wait(ctr,N)` 的 ctr 恰由 N 个 producer 累加;父入站 slot 数=孩子数。
 7. shard 覆盖完整不重叠;batch 多核写 slice 不重叠;融合后活跃 buffer ≤ L1;collective/route ≤ 虚通道/color 预算。
-8. **dataflow 图无环**(含 reduce 树)⇒ KPN 确定性 + 无死锁。**`ddf.ring` 的折叠图含环、原样误拒**:改查**按轮展开图** + 三结构条件(`slots≥2` 双缓冲、`rounds` 有限、最近邻)= systolic/Cannon 死锁自由;正确 ring 的环跨轮、展开即消失,同轮成环的误规约仍被抓住(可执行检查器 `verify_ring` 见 §3.4)。
+8. **dataflow 图无数据依赖环**(含 reduce 树)⇒ KPN 确定性 + 无**数据依赖**死锁(无界 FIFO 语义)。**`ddf.ring` 的折叠图含环、原样误拒**:改查**按轮展开图** + 三结构条件(`slots≥2` 双缓冲、`rounds` 有限、最近邻)= systolic/Cannon 死锁自由;正确 ring 的环跨轮、展开即消失,同轮成环的误规约仍被抓住(可执行检查器 `verify_ring` 见 §3.4)。**注:无数据依赖环 ≠ 无资源死锁**——有界 buffer 的循环占用另由规则 10 守。
 9. **驻留闭合(屋脊线)**:标 `l1` 的激活 / 中间值 / reduction state 在 mega-kernel 全程不得降到 `ldram`(spill 偷 S0、抬高屋脊线);唯一例外是 cost-model 证明 spill 后 S0 仍主导。`ldram` 只承载经 S0 流入的权重 / KV。
+10. **资源(buffer/slot)死锁自由**:有界 slot 下,即便无数据依赖环,KPN 仍可能因 buffer 循环占用人为死锁(producer 等下游腾 slot、下游等 producer 数据,形成等待环)。守法两条:① 每 slot 编译期 `depth ≥ 最大 outstanding`(规则 6 counter 配平 + 父给孩子留固定小 slot 已给底座);② **slot 等待图无环**——reduce 树 / allgather 的 slot 依赖天然是树、`ddf.ring` 按轮展开 + 双缓冲消环 ⇒ 无循环占用。**静态查、非 runtime credit**(§3.3.7 ④)。
+11. **epoch 闭合(跨 token 复用,全局)**:persistent mega-kernel 逐 token 复用同一批 slot/counter,旧轮 notify 不得被新轮消费 ⇒ 所有跨核 slot/counter 带 `epoch`、寻址 `slot[·][epoch%depth]`,verifier 静态查 `depth ≥ 最大跨 epoch outstanding`。**全局适用**(reduce 树 / ring / allgather 皆然),非仅 §3.3.7 流式 allgather 的局部规则。
 
 性能 hint(algo / tile / fusion)**不得改通信结构、不得把 `l1` 中间值打到 `ldram`**,否则拒绝或退回重验。
 
@@ -1131,18 +1125,20 @@ L1 装不下哪类操作数?
 
 完备性**只就"三类操作数溢出 × 两根部署轴" + monoid-可表达的归约**而言。**不覆盖**数据依赖的动态控制流 / dispatch(MoE top-k 选 expert、稀疏注意力选块)——正交**第四类(控制流,非"切轴"也非"归约")**,本节即声明"机制已定、一期不下硅"(运行期 `resident.lookup` + `on_arrive` 条件流)。划清它,命题才不被一个稀疏/MoE 反例掀翻;**三类操作数的容量溢出本身,确已被这套界面完备覆盖**。
 
+**另一类正交物 · scan / 前缀(carry-and-emit)**:`cumsum` 这类**逐位置出值**的算子(MoE 容量路由的 token-count cumsum、top-p 采样 CDF、varlen 的 `cu_seqlens`、indexer 累计阈值切点)同样不在本命题内,但**与 dispatch 机制不同**——它不是数据依赖选址,而是**轴保持、出 N 个逐位置结果**的第三种 dataflow 形状,与本文 `reduction_state` **共用同一 online 归约 monoid**,只差"在每个 `update` 处发射 running 值"而非"只在 `finalize` 发射单一结果"。落不进 `reduction_state` 仅因 `finalize→单一 result` 的签名表达不了"逐位置发射";落不进 dispatch 因它**数据无关、出值不出地址**。**别踩"串行"误区**:结合算子的 scan **可并行**(up-sweep 复用 §3 reduce 树 + 一趟 down-sweep 分发,O(log n) 深度、O(1) streaming carry)——硬件上**可表达**(`stream`/`ring` 的 carry substrate + 上述 up/down-sweep),只是**未列为一等 operation、不在完备性命题内**,且多为小轴廉价算子、本就不在"撑爆 L1"那根轴。
+
 #### 8.5.3 可执行性边界(真码 / stub)
 
 | 件 | 可执行程度 | 真 / stub |
 |---|---|---|
 | 第一层(三场景 + 统一自测) | **直接 `python` 跑、数值全对** | 真:DTensor/placement、`@sum`/`@online_softmax` 两个 monoid、FFN A/B、Flash/Ring、嵌套、verifier |
 | 第二层 ddf(`stream`/`cc.reduce`/`cc.allgather`/`ddf.ring`) | well-formed IR | `ddf.ring`/`slot_read` 是提议的新构造(Ring 唯一真改①);其余既有 |
-| 第三层(Cmct / pypto / AscendC) | 仿真码 / 随 CANN 编译 | `BlockEpilogueStreamKToL1`/`SoftmaxFlashV2`/`pl.*` 结构真;`DdfNotifyReady`/`DdfRingSend` 是 ddf↔运行时胶水,待接 |
+| 第三层(核内 tile GEMM / pypto / 向量核) | 仿真码 / 随 CANN 编译 | `stream_k_epilogue_to_l1`/`online_softmax_flash`/`pl.*` 结构真;`DdfNotifyReady`/`DdfRingSend` 是 ddf↔运行时胶水,待接 |
 
 #### 8.5.4 来源
 
-- **真实库**:AscendC(ops-transformer)`attention/incre_flash_attention`、`fused_infer_attention_score`+`common/op_kernel/arch22/fia_block_vec_nonquant_mla.h`(`SoftmaxFlashV2`)、`flash_attention_score`、`block_sparse_attention/.../block_epilogue_online_softmax.hpp`;FFN 的 `ops-nn/matmul/common/cmct` Stream-K(`KernelMatmulStreamK`+`BlockEpilogueStreamK`)、`activation/swi_glu`。pypto(pypto-lib)`models/deepseek/v4/decode_sparse_attn.py`(`qk_pv`+`merge_norm`=四个 operation)、`prefill_attention_hca.py`、`examples/intermediate/softmax.py`。
-- **设计文档**:`wse_local_memory_programming_model.md` §2.1(thesis)、§2.2(online reduction monoid 退化↔满配)、§2.4(两根正交轴)、§3.3.4-3.3.8(reduction_state/matmul切分/放置传播/核间通信/规则8)、§4.4.2(FFN A/B)、§6.1(屋脊线翻面)、§6.4/§6.5(ring)、§6.8。
+- **真实库**:对接 CATLASS / AscendC 等价件(符号名示意、不逐字绑定)——attention 侧 = incremental-flash-attention、fused-infer-attention-score、flash-attention-score、block-sparse online-softmax epilogue(均为在线-softmax flash 类向量核);FFN 侧 = Stream-K 切 K split-k 内核 + epilogue、SwiGLU 向量核。pypto(pypto-lib)`models/deepseek/v4/decode_sparse_attn.py`(`qk_pv`+`merge_norm`=四个 operation)、`prefill_attention_hca.py`、`examples/intermediate/softmax.py`。
+- **设计文档**:`wse_local_memory_programming_model.md` §2.1(thesis)、§2.2(online reduction monoid 退化↔满配)、§2.4(两根正交轴)、§3.3.4-3.3.8(reduction_state/matmul切分/放置传播/核间通信/规则8)、§4.4(FFN A/B)、§6.1(屋脊线翻面)、§6.4/§6.5(ring)、§6.8。
 - **学界**:FlashAttention(2205.14135)、Ring Attention(2310.01889)、Striped/zig-zag(2311.09431)、Ulysses(2309.14509)、Cannon systolic(1969)、Roofline(Williams CACM 2009)。
 
 > **收口**:L1 容量太小放不下什么,就沿哪根轴切什么——**权重过大→FFN 切权重(`sum` 退化态)、中间值过大→Flash 切 reduction 轴(`online_softmax` 满配态、容量内核零 `cc.*`)、输入过大→Ring/merge 树 切 seqlen 轴(同一满配态、分布外层 + 容量内核;decode 树 / prefill 环)**。三者共享 `map+reduction_state+placement+ddf 搬运` 一套机制,只在「切什么轴 / monoid 退化还是满配 / 部署在容量轴还是分布轴」三处取值不同,互为变体、连续无断层、各自零或极小增量。**就三类操作数的容量溢出而言,新编程界面完备**(数据依赖 dispatch 另属正交类,不在此命题内)。
@@ -1151,7 +1147,7 @@ L1 装不下哪类操作数?
 
 ## 9. 落到真实模型:DeepSeek V4 一层算子映射进三场景
 
-> 把命题钉到一个真实模型:DeepSeek V4(`deepseekV4-config.json` / `deepseekV4-decode_128k_ascii_shapes.md` / pypto `models/deepseek/v4/`)。常量:hidden 7168、128 head×head_dim 512(rope 64/nope 448)、**MLA `num_kv_heads=1`**、q_lora 1536、o_lora 1024/o_groups 16、moe_inter 3072、**384 routed+1 shared top-6**、61 层(`compress_ratio` 128/4 交替)、indexer(`index_n_heads`64×`index_head_dim`128、`index_topk`1024)、稀疏 **top-1152 = `sliding_window`128 + 压缩/选中 1024**、HC 超连接 `hc_mult=4`(残差流 [1,1,4,7168])、`max_pos` 1M。
+> 把命题钉到一个真实模型:DeepSeek V4(`deepseekV4-config.json` / `deepseekV4-decode_128k_ascii_shapes.md` / pypto `models/deepseek/v4/`)。常量:hidden 7168、128 head×head_dim 512(rope 64/nope 448)、**MLA 单 KV 头(1 共享 512-d latent,`wkv` 单投影;config 无 `num_kv_heads` 键)**、q_lora 1536、o_lora 1024/o_groups 16、moe_inter 3072、**384 routed+1 shared top-6**、61 层(`compress_ratio` 128/4 交替)、indexer(`index_n_heads`64×`index_head_dim`128、`index_topk`1024)、稀疏 **top-1152 = `sliding_window`128 + 压缩/选中 1024**、HC 超连接 `hc_mult=4`(残差流 [1,1,4,7168])、`max_pos` 1M。
 
 ### 9.1 一层算子逐一归位(每个真实算子 → 哪个场景 / 装得下不切)
 
@@ -1163,7 +1159,7 @@ L1 装不下哪类操作数?
 | RMSNorm(input/q/kv/ffn/post) | `[7168]`/`[1536]`/`[512]` | —(小,激活归约) | **不切**(repl-recompute) | (Σx² 本地) | — | — |
 | `wq_a` q 低秩下投影 | `[1536,7168]` | 权重 | **场景一 FFN** | split-k | `sum` | 小 all-reduce(qr→repl) |
 | `wq_b` ColumnParallel 上投影 | `[65536,1536]`→q[128,512] | 权重 | **场景一** | split-n | —(出 shard) | 无 + q all-gather→repl(KB) |
-| `wkv` 当前 token KV 投影→latent | `[512,7168]` | 权重 | **场景一** | split-k | `sum` | 小 all-reduce(latent→repl) |
+| `wkv` 当前 token KV 投影→latent | `[512,7168]`(3.7M,**小**) | —(小,装得下) | **不切(repl 默认)/ 可场景一** | repl 或 split-k | (split-k)`sum` | replica 免通信 / 或 tiny all-reduce(latent→repl) |
 | RoPE(apply_rotary,rope 64 维) | q/k rope 段 | — | **不切**(逐元素) | — | — | — |
 | **indexer 压缩+打分**(ratio=4 层) | 64 head×128,压缩块 32768→**topk 1024** | **中间值**(indexer 分数 over 众多压缩块) | **场景二 Flash** | 切块轴 + topk | `online_softmax`(LSE) | indexer reduce ⓪ |
 | **稀疏注意力** attend top-1152 | q[128,512] × (window128 + 压缩/选中1024) | **中间值**(分数 over 长 KV)/ KV cache(输入) | **场景二(decode)/ 场景三(prefill)** | reduction 轴 Sk / seqlen S | `online_softmax`(+sink) | 段合并 reduce ① |
@@ -1174,7 +1170,7 @@ L1 装不下哪类操作数?
 
 ### 9.2 三场景各收纳了 V4 的哪些算子
 
-- **场景一 FFN(权重过大 ⇒ 切权重,`sum` 退化态)**:MoE expert FFN(**典型,= §1 的 3072/7168 真实形状**)+ **所有投影**(`wq_a`/`wq_b`/`wkv`/`wo_a`/`wo_b`/`gate`)+ HC 混合权重。全是 split-k/n → `sum` → `cc.reduce`/`gather`。V4 一层 3 处结构性 reduce 里 **2 处(②`wo_b`、③MoE)是场景一**。
+- **场景一 FFN(权重过大 ⇒ 切权重,`sum` 退化态)**:MoE expert FFN(**典型,= §1 的 3072/7168 真实形状**)+ **大投影**(`wq_b`/`wo_a`/`wo_b`,split-k/n → `sum` → `cc.reduce`/`gather`)+ HC 混合权重;**小投影**(`wq_a`/`wkv`/`gate`,3.7~11M)默认 **replicate 免通信**(或 split-k 出 tiny all-reduce、藏 S0 下)。V4 一层 3 处结构性 reduce 里 **2 处(②`wo_b`、③MoE)是场景一**。
 - **场景二 Flash(中间值过大 ⇒ 切 reduction 轴,`online_softmax` 满配态)**:decode 稀疏注意力对**已选中**的 1152 块求 online-softmax(+ 跨 S-shard 段合并)+ **indexer 对压缩块打分的 LSE softmax**。**⚠️ 选择 ≠ 归约(P1,关键澄清)**:`online_softmax`/LSE 这部分(对**给定**块集求 monoid 归约)属场景二、可表达;但 **"选哪 top-1024 压缩块 / 哪 1152"的 topk SELECTION 是数据依赖 dispatch**——它决定下游 gather 的**地址集合**,**不是 online reduction monoid 能表达的对象,属 §8.5.2 排除的正交类(与 MoE token routing 同类)、不算进场景二**。即 indexer/稀疏注意力 = **正交 selection(out)+ 场景二 reduction(in)** 的复合,不能整块塞进场景二。**V4 特化**:`num_kv_heads=1` 单 latent ⇒ 无 head 可切(Ulysses 死路);稀疏 top-1152 ⇒ 每步 attended 小、但**选它的压缩 cache 大** ⇒ 真正的 reduction 在"段合并 ①"(跨 S-shard 的压缩 cache,= §3 merge 树)。真实核见 pypto `decode_sparse_attn.py`、`decode_attention_{swa,csa,hca}.py`(window+压缩+sink 几个 layer 变体)。
 - **场景三 Ring(输入过大 ⇒ 切 seqlen 轴,同一满配态)**:prefill 长上下文稀疏注意力(Q/K/V 整条 prompt 大)+ **压缩 KV cache 本身过大**(ratio=4 一层 `[262272,512]≈268MB`)必须沿 S/压缩块 `shard<S>`。**诚实**:V4 reference 实现 prefill `gated on start_pos==0`、**无 chunked prefill、无 seq/context parallel** ⇒ Ring 是 **WSE 借 local DRAM 在片上自做 prefill 的方案**、不在 V4 reference 里(§5.5:WSE 比纯 SRAM 更该自做 prefill,不学 Cerebras 卸 prefill)。
 
@@ -1196,7 +1192,7 @@ RMSNorm×N、RoPE、HC 超连接残差流 [1,1,4,7168]、sinkhorn 混合、resid
 ```mlir
 ddf.placement @v4_decode_layer {                 // 256 核、每核 L1 + 私有 local DRAM、无 global mem
   weights         : shard           @ldram        // wq_b/wo_b/expert w1/w3/w2/indexer.wq_b——巨大,weight-stationary
-  kv_compress_idx : shard<S/block>  @ldram        // window/压缩/indexer cache 沿 S(压缩块)切——256 核复制不起 268MB
+  kv_compress_idx : shard<S/block>  @ldram        // 注意力 window/压缩 KV 沿 S(压缩块)切——256 核复制不起 268MB(indexer 小 cache 例外:repl、按 index-head 切,见 ⓪)
   small_w_norm_hc : repl            @l1           // norm/HC/gate/小投影,复制免通信
   activation      : repl            @l1           // HC 残差流[1,1,4,7168]+各激活,钉 L1 不 spill
 }
@@ -1210,7 +1206,9 @@ ddf.placement @v4_decode_layer {                 // 256 核、每核 L1 + 私有
 x   = wse.hc_pre_attn(block_in); x = wse.rmsnorm(x, w.attn_norm)          # repl,零通信
 q   = wse.rope(wse.matmul(wse.rmsnorm(wse.matmul(x, w.wq_a)@shard("k"),   # 段一 Q 投影(§1 场景一式 split-k/n);qr→repl
                           w.q_norm), w.wq_b)@shard("n"))                  # split-n→shard<head>,末端 q all-gather→repl
-sel = wse.indexer_topk(x, kv.idx_cache@shard("block"))                    # ⓪ ratio=4:index-head 归约 + topk1024(见下)
+kvt = wse.rope(wse.rmsnorm(wse.matmul(x, w.wkv), w.kv_norm))              # 当前 token KV:单 wkv[512,7168]→512-d latent(MLA 1 头)→写 kv.win@shard("S")
+kvc = wse.compress(x, w.wkv_c, w.wgate)                                   # Compressor 门控池化 ratio 块→压缩 KV→写 kv.cmp@shard("S")(有压缩的层)
+sel = wse.indexer_topk(x, kv.idx_cache@repl)                    # ⓪ ratio=4:index-head 归约 + topk1024(见下)
 o   = wse.sparse_attn(q, kv.win@shard("S"), kv.cmp@shard("S"), sel,       # ① online-softmax over top-1152 + 段合并
                       sink=w.attn_sink)                                   # KV shard<S> ⇒ 各核本核选中行
 a   = wse.matmul(o, w.wo_b)@shard("k")                                    # ② 输出投影 RowParallel→partial→all-reduce
@@ -1223,9 +1221,9 @@ block_out = wse.hc_post_ffn(h)                                            # repl
 **第二步 · 第二层 ddf IR**——投影段(段一 Q 投影 = §1 场景一式)与 expert FFN(段二 = §1 场景一 / §1.4 `sum` 退化态)**不重复**,这里只展开**注意力侧两处 `cc.reduce` + FFN down 一处**怎么从放置 derive:
 
 ```mlir
-// ⓪ indexer 打分(仅 ratio=4):idx_cache shard<block>、64 index-head shard ⇒ 末端跨核 sum
+// ⓪ indexer 打分(仅 ratio=4):64 index-head shard(wq_b ColumnParallel)+ idx_cache repl ⇒ 沿 index-head 跨核 sum
 %sc_p = ddf.stream axis=block(32768) {                       // 沿压缩块流(容量 streaming,§2)
-          %s = ddf.k.indexer_score %x, (dram_to_l1 %idxw[:,%i]) }   // 本核 index-head 段的打分 → partial<384tok>
+          %s = ddf.k.indexer_score %x, (dram_to_l1 %idxw[:,%i]) }   // 本核 index-head 段的打分 → partial<S/4 块>(≈32768@128k;沿 index-head 待归约)
 %score = ddf.cc.reduce %sc_p, @sum, out=repl                 // ⓪ index-head 归约(= model.py all_reduce);repl 后 topk1024
 // 注:topk 选块 = 数据依赖 dispatch(§9.2 正交 selection),不在 monoid 内;⓪ 只归约"给定块集"的分数。
 
@@ -1238,7 +1236,7 @@ ddf.stream axis=Skv_local {                                  // 本核选中行(
 %o     = ddf.cc.reduce %o_loc, @online_softmax, out=repl     // ① 段合并:跨 S-shard merge 树(decode 默认归约,§3)
 //   ↑ 与 ② / ③ 的 @sum reduce 是同一分布-reduction 机制、同一 notify 树,只换 merge 函数(rescale vs 加)。
 
-// ② 输出投影 wo_b RowParallel:收缩 head·group 轴 shard ⇒ partial → all-reduce(= §1.4 A 同构)
+// ② 输出投影 wo_b RowParallel:收缩 o_groups×o_lora 轴(16×1024=16384)shard ⇒ partial → all-reduce(= §1.4 A 同构)
 %ap = ddf.stream axis=k { %ap = ddf.k.matmul %o, (dram_to_l1 %wo_b[%i,:]), acc=%ap }   // split-k → partial<7168>
 %a  = ddf.cc.reduce %ap, @sum, out=repl                      // ② all-reduce → repl(hc_post_attn 吃 repl)
 
@@ -1252,11 +1250,11 @@ ddf.foreach %e in route6_plus_shared {                       // top-6 routed + 1
 
 **第三步 · 第三层 tile IR(每处 collective 落硅 → 单核 kernel + 收发 hook)**:
 
-| 第二层 op | 第三层(Cmct / AscendC / runtime ABI) |
+| 第二层 op | 第三层(核内 tile GEMM / 向量核 / runtime ABI) |
 |---|---|
-| ⓪/②/③ `cc.reduce @sum` | split-k 段:`KernelMatmulStreamK`+`BlockEpilogueStreamK`,跨块 partial 归约从 `workspaceGlobal_` 迁到 `cc.reduce`;collective 本身 = `DdfHwReduce`(NoC notify 树、`O(log K)`)、**到第三层作为 op 消失** |
-| ① `cc.reduce @online_softmax` | per-core 内核 = `SoftmaxFlashV2`(running-max rescale,对照 §2.4 第三层);段合并 = 同 notify 树但 merge 函数带 rescale;sink 进 finalize 分母 |
-| indexer score / swiglu / rmsnorm | `BlockMmad`(L1Tile + L0 ping-pong)+ AscendC 向量(`swi_glu_bf16.hpp` / `rms_norm_regbase.h`),全 `LocalTensor` 核内、无跨核 DataCopy |
+| ⓪/②/③ `cc.reduce @sum` | split-k 段:`stream_k_matmul`+`stream_k_epilogue`,跨块 partial 归约从 GM workspace 迁到 `cc.reduce`;collective 本身 = `DdfHwReduce`(NoC notify 树、`O(log K)`)、**到第三层作为 op 消失** |
+| ① `cc.reduce @online_softmax` | per-core 内核 = `online_softmax_flash`(running-max rescale,对照 §2.4 第三层);段合并 = 同 notify 树但 merge 函数带 rescale;sink 进 finalize 分母 |
+| indexer score / swiglu / rmsnorm | `block_mmad`(L1 tile + L0 ping-pong)+ 向量核(SwiGLU 向量核 / RMSNorm 向量核),全 tile 核内、无跨核 DMA copy |
 
 **一句话**:整层四处结构性 reduce 全是**一份 placement 注解(KV `shard<S>` + 收缩轴 `shard`)推出的 partial 的消解**——③② 是 `sum` 退化态(场景一)、① 是 `online_softmax` 满配态(场景二容量内核 + §3 merge 树外层)、⓪ 是 index-head 上的 `sum`;三流水(§1.4)下 `cc.reduce`=S2 全藏进下段 S0 权重流,HC 残差流全程 `repl`、层间零通信。**用户从未手写 `reduce/allgather`,只标了张量住哪、怎么切(§9.4 的 WSE-vs-MP=8 分野即此放置之果)。**
 
