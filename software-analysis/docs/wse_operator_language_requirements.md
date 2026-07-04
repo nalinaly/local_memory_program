@@ -6,6 +6,8 @@
 
 主文档只保留核心结论、硬件事实、语言要求、三层分工、代表场景摘要和边界说明；完整 IR 规范、硬件 lowering、示例推导、`reduction_state` 形式化和架构长对照放到支撑文档。
 
+本文所说“三层分工”指可执行编程栈：**Alg 算子算法语义层、DDF 分布式数据流层、HW 硬件映射层**。数学规格层只作为 reference semantics，用于说明目标结果，不作为可执行 IR 层。
+
 ## 0. 结论先行
 
 WSE 算子语言的新要求，不是多几个内置 op，而是必须把 **placement、movement、online `reduction_state`、event-driven pipeline 和 elastic prefetch** 同时变成一等概念。
@@ -66,7 +68,7 @@ WSE 的关键差异在于：local DRAM 是每核私有的，不能作为核间�
 
 从数据搬运视角看，CUDA 主要围绕 global memory -> shared memory / register -> compute 组织优化；Ascend C 主要围绕 GM -> L1 / UB / LocalTensor -> compute -> GM 组织 tiling 与 copy / compute pipeline。WSE 则同时面对两条路径：local DRAM -> 本核 L1，以及本核 L1 -> 远端 L1 / NoC collective。后一条路径使 movement 不再只是普通 memory copy，而是分布式数据流与跨核同步问题。
 
-与 CUDA / Ascend C 中常见的 load/store + memory hierarchy 优化不同，WSE 的 NoC 可能直接提供 broadcast、multicast、allgather、reduce 等硬化通信能力。因此，`cc.allgather` 在第二层 ddf IR 中应是语义一等公民；在第三层 hardware / tile IR 中也应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 等硬件指令，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
+与 CUDA / Ascend C 中常见的 load/store + memory hierarchy 优化不同，WSE 的 NoC 可能直接提供 broadcast、multicast、allgather、reduce 等硬化通信能力。因此，`cc.allgather` 在 DDF 层 IR 中应是语义一等公民；在 HW 层 IR 中也应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 等硬件指令，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
 
 | 维度 | CUDA / GPU | Ascend C / 传统昇腾 NPU | WSE |
 |---|---|---|---|
@@ -137,6 +139,8 @@ partial 是否需要 `reduce` / merge，则由归约轴切分和 consumer 语义
 
 `reduction_state` 把 full-axis reduction 改写成在线、恒定状态的归约：
 
+`reduction_state` 的 `fields / init / update / merge / finalize` 是 Alg 算子算法语义层中的数学合同，不包含 NoC、core id、slot、counter、DMA 或 prefetch。DDF 层只实例化这个合同，不能从 opaque `softmax` / `attention` op 自动发明它。
+
 ```text
 init() -> state
 update(state, tile) -> state
@@ -146,8 +150,8 @@ finalize(state) -> result
 
 其中：
 
-- `update` 处理容量 streaming：轴太长、装不下 L1 时，按 tile 增量推进 state。
-- `merge` 处理分布 reduction：归约轴 shard 到多核后，合并各核已成形 state。
+- `update` 的数学定义在 Alg 层；它通常被 DDF 层实例化为本核 stream update。
+- `merge` 的数学定义也在 Alg 层；它通常被 DDF 层实例化为核内 tree、跨核 `cc.reduce`、ring merge 或 `on_arrive` merge。
 - `finalize` 与 `merge` 正交：例如 `@attn_online_state` 的 `acc / l` 必须在全局 state 完成后做，不应塞进 `merge`。
 - `sum` 是退化态：`merge` 是加法，`finalize` 可为空。
 - `@attn_online_state` 是 attention 场景的满配态：state 包含 running max、sum 和 accumulator，`merge` 需要 rescale。
@@ -156,7 +160,7 @@ finalize(state) -> result
 
 ### 2.5 movement / NoC collective
 
-WSE 需要把 movement 作为第二层语义一等概念：
+WSE 需要把 movement 作为 DDF 层语义一等概念：
 
 - `stream`：本核沿容量轴流式读取 local DRAM。
 - `ring`：KV / 激活段沿核环流动。
@@ -165,7 +169,7 @@ WSE 需要把 movement 作为第二层语义一等概念：
 - `cc.broadcast` / `cc.multicast`：把数据分发到 core group。
 - `write_notify`：点对点 fallback 与事件通知底座。
 
-这些 movement 可以 lowering 到第三层 NoC 硬件指令；不应默认降成普通 load/store 组合。
+这些 movement 可以 lowering 到 HW 层 NoC 硬件指令；不应默认降成普通 load/store 组合。
 
 ### 2.6 Shape/Layout Transform 的 owner-preserving 约束
 
@@ -173,13 +177,13 @@ WSE 需要把 movement 作为第二层语义一等概念：
 
 如果一个 sharded tensor 的 shape/layout transform 会改变元素归属，例如 `[M,N] shard(M)` transpose 后要求得到 `[N,M] shard(N)`，或者 `[M,1] shard(M)` broadcast 后要求得到 replicated `[M,N]`，则它不再是普通 local transform，而必须显式表达为 `ddf.redistribute`、`cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.alltoall` 或 `cc.permute` 等 movement。若硬件 NoC collective 无法满足对应地址规律，verifier 应拒绝或要求改变 placement / layout。
 
-因此，第一层 DSL 需要保留用户的逻辑 shape 语义，例如 `transpose`、tensor broadcast、`x + bias`；第二层 ddf IR 需要根据 placement 判断该语义是否 owner-preserving，并在 owner-changing 时显式插入 movement；第三层 hardware IR 只负责执行 local tile transform 或 NoC collective，不应反向猜测高层 tensor 语义。
+因此，Alg 层 DSL 需要保留用户的逻辑 shape 语义，例如 `transpose`、tensor broadcast、`x + bias`；DDF 层 IR 需要根据 placement 判断该语义是否 owner-preserving，并在 owner-changing 时显式插入 movement；HW 层 IR 只负责执行 local tile transform 或 NoC collective，不应反向猜测高层 tensor 语义。
 
-这条规则体现了 WSE 与 CUDA / Ascend C 的关键差异：在有 GM / global memory 的体系中，全局 transpose / broadcast 可以通过 workspace 或后续 kernel 兜底；在 WSE 中，owner-changing 的 shape/layout transform 必须进入第一层语义与第二层 movement IR，不能隐藏在普通 load/store 或 local DRAM 访问中。
+这条规则体现了 WSE 与 CUDA / Ascend C 的关键差异：在有 GM / global memory 的体系中，全局 transpose / broadcast 可以通过 workspace 或后续 kernel 兜底；在 WSE 中，owner-changing 的 shape/layout transform 必须进入 Alg 层语义与 DDF movement IR，不能隐藏在普通 load/store 或 local DRAM 访问中。
 
 ### 2.7 event-driven pipeline
 
-第二层 IR 不能只有 `send` 和 `wait`。跨核流水需要表达：
+DDF 层 IR 不能只有 `send` 和 `wait`。跨核流水需要表达：
 
 - `write_notify`
 - `on_arrive`
@@ -217,13 +221,13 @@ Verifier 负责合法性，至少覆盖：
 
 Cost model 负责选择策略，判断 `reduce`、`allgather`、broadcast、ring、硬化 collective 或 fallback 点对点是否能与 S0 / S1 overlap。
 
-## 3. 核间通信的双重一等性：L2 是语义一等，L3 是硬件一等
+## 3. 核间通信的双重一等性：DDF 层是语义一等，HW 层是硬件一等
 
 WSE 的核间通信不能被视为普通 load/store 的组合优化。由于硬件 NoC 提供类集合通信能力，并可能提供 broadcast / multicast / allgather / reduce 等硬化通路，编程语言必须在两个层级同时承认核间通信的一等地位。
 
-### 3.1 第二层：语义一等
+### 3.1 DDF 层：语义一等
 
-第二层 ddf IR 中，通信 op 表达的是语义和依赖，而不是某个固定软件搬运循环：
+DDF 层 IR 中，通信 op 表达的是语义和依赖，而不是某个固定软件搬运循环：
 
 - `cc.allgather`
 - `cc.reduce`
@@ -243,11 +247,11 @@ WSE 的核间通信不能被视为普通 load/store 的组合优化。由于硬�
 - 如何计数完成。
 - 如何绑定 consumer。
 
-例如 `cc.allgather` 在第二层表示某个 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以被 lowering 成 bulk、tiled、ring 或 fallback p2p。
+例如 `cc.allgather` 在 DDF 层表示某个 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以被 lowering 成 bulk、tiled、ring 或 fallback p2p。
 
-### 3.2 第三层：硬件一等
+### 3.2 HW 层：硬件一等
 
-第三层不重新决定通信语义，但必须能表达硬件 NoC 指令。第二层的 `allgather` 不应默认 lowering 成 load/store loop，而应优先映射到：
+HW 层不重新决定通信语义，但必须能表达硬件 NoC 指令。DDF 层的 `allgather` 不应默认 lowering 成 load/store loop，而应优先映射到：
 
 - NoC broadcast
 - NoC multicast
@@ -261,18 +265,18 @@ fallback 才使用 `write_notify` 点对点拼装。
 错误分层是：
 
 ```text
-第二层 allgather -> 第三层 load/store 循环
+DDF 层 allgather -> HW 层 load/store 循环
 ```
 
 正确分层是：
 
 ```text
-第二层 cc.allgather 表达语义与依赖
+DDF 层 cc.allgather 表达语义与依赖
     -> cost model 选择 bulk-HW / ring / tiled multicast / fallback p2p
-    -> 第三层映射到 NoC broadcast / multicast / collective DMA / runtime hook
+    -> HW 层映射到 NoC broadcast / multicast / collective DMA / runtime hook
 ```
 
-第三层可以有如下硬件 IR 表达面：
+HW 层可以有如下硬件 IR 表达面：
 
 ```mlir
 hw.noc.broadcast %src, %dst, group=%row_group
@@ -282,7 +286,7 @@ hw.noc.reduce %partial, %out, op=sum, group=%tree_group
 hw.noc.wait %event
 ```
 
-这些不是用户在第一层手写的指令，也不是第二层语义本身，而是第二层 collective lowering 后选择的硬件实现。
+这些不是用户在 Alg 层手写的指令，也不是 DDF 层语义本身，而是 DDF 层 collective lowering 后选择的硬件实现。
 
 ## 4. WSE 编程语言的真实挑战：通信、同步与 DRAM 不确定性的共同编译
 
@@ -317,7 +321,7 @@ Verifier 不能只检查 `merge` 是否存在，还要检查当前 lowering 是�
 - local tile layout 与 remote receive layout 可描述。
 - bank / alignment / packing 满足约束。
 
-因此通信不能主要靠用户显式写 send / recv，也不能靠第三层临时拼 load/store。编译器必须从 placement、layout、consumer demand 和 `reduction_state` 中推导通信，并尽量整理成硬件 collective 可接受的地址描述符。
+因此通信不能主要靠用户显式写 send / recv，也不能靠 HW 层临时拼 load/store。编译器必须从 placement、layout、consumer demand 和 `reduction_state` 中推导通信，并尽量整理成硬件 collective 可接受的地址描述符。
 
 这反过来要求 placement 至少能携带或推导：
 
@@ -383,23 +387,23 @@ cycle 112: remote consume i 开始
 
 Cost model 应使用区间和裕量判断 overlap，而不是用固定单点 latency 做全局 cycle 表。prefetch 的目标是平滑 DRAM 波动、增加 overlap slack，不是把整层程序变成精确周期脚本。
 
-## 5. 三层分工
+## 5. 三层分工：Alg / DDF / HW
 
-WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没有通信”，而是：第一层表达算法和放置意图，第二层表达分布语义和事件依赖，第三层承接本地 tile compute、DMA、prefetch 与硬件 NoC collective。
+WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没有通信”，而是：Alg 层表达算法和放置意图，DDF 层表达分布语义和事件依赖，HW 层承接本地 tile compute、DMA、prefetch 与硬件 NoC collective。
 
 | 层级 | 负责什么 | 通信地位 |
 |---|---|---|
-| 第一层 DSL | 表达算法语义、placement 意图、`reduction_state` 名称 | 用户不直接写底层 `send/wait`，但 placement 会触发通信 |
-| 第二层 ddf IR | 表达分布、partial、movement、collective、状态、事件依赖 | 通信是语义一等公民 |
-| 第三层 hardware / tile IR | 表达本核 tile compute、DMA、prefetch、NoC 指令、硬件 collective intrinsic | 通信是硬件一等公民 |
+| Alg 层 DSL | 表达算法语义、placement 意图，并定义或引用 `reduction_state` 的数学合同 | 用户不直接写底层 `send/wait`，但 placement 会触发通信 |
+| DDF 层 IR | 表达分布、partial、movement、collective、状态、事件依赖 | 通信是语义一等公民 |
+| HW 层 IR | 表达本核 tile compute、DMA、prefetch、NoC 指令、硬件 collective intrinsic | 通信是硬件一等公民 |
 
-### 5.1 第一层 DSL：写算法语义，不写通信脚本
+### 5.1 Alg 层 DSL：写算法语义，不写通信脚本
 
-第一层面向算子作者。用户应表达：
+Alg 层面向算子作者。用户应表达：
 
 - tensor 算法结构；
 - 权重 placement 意图；
-- 使用哪个 `reduction_state`；
+- 定义或引用 `reduction_state` 的数学合同，包括 `fields / init / update / merge / finalize / semantic tier`；
 - 可选 schedule hint，例如 tile、fusion 边界、collective 倾向或流水深度。
 
 用户不应手写底层 `send`、`wait`、`allgather` 或逐核程序。
@@ -408,9 +412,9 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 
 shard movement 则由 consumer demand 和 cost model 推导出 `cc.allgather`、broadcast 等路径。
 
-### 5.2 第二层 ddf IR：表达分布和通信语义
+### 5.2 DDF 层 IR：表达分布和通信语义
 
-第二层是 WSE 相对 GPU-style tile DSL 的核心增量。它显式表达：
+DDF 层是 WSE 相对 GPU-style tile DSL 的核心增量。它显式表达：
 
 - memory space：`l1`、`local_dram`、`batch_memory`；
 - placement：`shard`、`replicate`、`partial`；
@@ -418,35 +422,35 @@ shard movement 则由 consumer demand 和 cost model 推导出 `cc.allgather`、
 - event：`write_notify`、`on_arrive`、counter、slot、epoch、source tag；
 - online `reduction_state` 的 `update`、`merge`、`finalize` 调用点。
 
-第二层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
+DDF 层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
-### 5.3 第三层 hardware / tile IR：本地程序视角，但能发起硬件通信
+### 5.3 HW 层 IR：本地程序视角，但能发起硬件通信
 
-第三层仍然以每个 core 的本地程序为视角，但这个本地程序可以发起 DMA、prefetch、event wait 和 NoC collective 指令。它不重新推导 collective 的语义，但必须保留承接硬件 collective 的表达面。
+HW 层仍然以每个 core 的本地程序为视角，但这个本地程序可以发起 DMA、prefetch、event wait 和 NoC collective 指令。它不重新推导 collective 的语义，但必须保留承接硬件 collective 的表达面。
 
-因此第三层不能写成“只做单核 tile compute”。更准确的定位是：
+因此 HW 层不能写成“只做单核 tile compute”。更准确的定位是：
 
 ```text
-第三层 = tile compute + local DRAM load/prefetch + L1 buffer 管理
+HW 层 = tile compute + local DRAM load/prefetch + L1 buffer 管理
        + NoC broadcast / multicast / allgather / reduce
        + event wait / runtime ABI hook
 ```
 
-`allgather` 的例子最能说明边界：第二层 `cc.allgather` 表示 sharded 激活需要被消费者以某种方式重组；第三层根据 cost model 和硬件能力选择 NoC allgather、broadcast / multicast、collective DMA、ring 或 fallback `write_notify`。它不应默认退化成普通 load/store 循环。
+`allgather` 的例子最能说明边界：DDF 层 `cc.allgather` 表示 sharded 激活需要被消费者以某种方式重组；HW 层根据 cost model 和硬件能力选择 NoC allgather、broadcast / multicast、collective DMA、ring 或 fallback `write_notify`。它不应默认退化成普通 load/store 循环。
 
 ### 5.4 三层如何协作
 
 一次典型 lowering 是：
 
 ```text
-第一层：w2 选择 split-n，消费者需要完整 h
+Alg 层：w2 选择 split-n，消费者需要完整 h
     -> placement propagation 推导需要 allgather
-第二层：生成 cc.allgather，标注 group、axis、payload、consumer、epoch、slot
+DDF 层：生成 cc.allgather，标注 group、axis、payload、consumer、epoch、slot
     -> cost model 选择 bulk hardware collective / ring / tiled multicast / fallback p2p
-第三层：发起 hw.noc.allgather 或 runtime ABI hook，并与 tile compute / prefetch 协作
+HW 层：发起 hw.noc.allgather 或 runtime ABI hook，并与 tile compute / prefetch 协作
 ```
 
-这条链保留了三个关键事实：通信不是用户脚本，通信不是普通 load/store，通信也不是第三层重新发明的语义。
+这条链保留了三个关键事实：通信不是用户脚本，通信不是普通 load/store，通信也不是 HW 层重新发明的语义。
 
 ## 6. 三个代表场景摘要
 
@@ -470,11 +474,11 @@ decode 下激活小，权重是主要容量压力。FFN 的关键分叉是权重
 
 通信来自 placement、partial 解析和 shard consumer demand。
 
-第二层分别出现 `cc.reduce` 与 `cc.allgather`，第三层可以 lowering 到硬件 broadcast、multicast、allgather、reduce 或 fallback `write_notify`。
+DDF 层分别出现 `cc.reduce` 与 `cc.allgather`，HW 层可以 lowering 到硬件 broadcast、multicast、allgather、reduce 或 fallback `write_notify`。
 
 ### 6.2 FlashAttention：中间值过大
 
-FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解决方式不是新增一个黑盒 attention op，而是沿 softmax 归约轴 streaming，并用 L1 显式定义的 `@attn_online_state` 维护 running max、sum 和 accumulator。
+FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解决方式不是新增一个黑盒 attention op，而是沿 softmax 归约轴 streaming，并用 Alg 层显式定义的 `@attn_online_state` 维护 running max、sum 和 accumulator。
 
 这个场景证明：`reduction_state` 让 full-axis op 在线化。`update` 处理每个 KV tile，`finalize` 做 `acc / l`；如果只是单核容量 streaming，可以没有跨核 `cc.*`。跨核 KV shard 的合并则属于第三个场景的分布 reduction。
 

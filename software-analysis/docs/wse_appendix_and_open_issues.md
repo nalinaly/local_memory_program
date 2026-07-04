@@ -11,48 +11,35 @@
 3. prefill、MoE routing、dynamic dispatch 等后续扩展应放在哪个边界内；
 4. 当前设计还有哪些需要继续验证的开放问题。
 
-## 1. `reduction_state` 形式化
+## 1. `reduction_state` 形式化补充
 
-本节是形式化补充；主文档只使用其结论，不要求读者先读本节。
+本节是形式化补充；主文档只使用其结论，不要求读者先读本节。`reduction_state` 的完整 schema、FlashAttention 的 `@attn_online_state` 合同和 verifier 规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。附录只保留它为什么成立、为什么能支撑 topology 选择，以及哪些边界不能越过。
 
 ### 1.1 online reduction monoid
 
-`reduction_state` 是一个 online reduction monoid：它用恒定大小的 state 增量消费归约轴，并用可结合的 `merge` 支持树形或环形合并。
+`reduction_state` 可以理解为 online reduction monoid：它用恒定大小的 state 增量消费归约轴，并用可结合的 `merge` 支持树形、环形或事件驱动合并。
 
 两个约束最关键：
 
 - **online**：state 大小不随归约轴长度增长，不能 materialize 完整归约轴。
 - **monoid**：`merge` 至少满足结合律，并有单位元；若声明可交换，编译器可进一步利用乱序到达。
 
-它不是只服务 attention 的特殊机制。`sum`、`@attn_online_state`、RMSNorm 的平方和都可以落在同一接口上，只是 state 和 `finalize` 不同。
+它不是 attention 专用机制。`sum`、`@attn_online_state`、RMSNorm 的平方和都可以落在同一接口上，只是 state 字段、`merge` 和 `finalize` 不同。
 
-### 1.2 四个 operation
+### 1.2 `update / merge / finalize` 的形式化边界
 
-一个 `reduction_state` 至少包含四个 operation：
+`reduction_state` 至少包含 `init / update / merge / finalize` 四类 operation：
 
-```mlir
-ddf.reduce_op @name {
-  state = (...)
-
-  init()              -> state
-  update(state, tile) -> state
-  merge(state, state) -> state
-  finalize(state)     -> result
-}
-```
-
-语义分工如下：
-
-| operation | 语义角色 | 常见 lowering |
+| operation | 语义角色 | 关键边界 |
 |---|---|---|
-| `init` | 单位元 | 本核初始化 |
-| `update` | 吃原始 tile，推进 state | 容量 streaming 轴上的核内 tile kernel |
-| `merge` | 合并两个已成形 state | 跨核 reduce tree / ring，或核内 tile-group tree |
-| `finalize` | 产生最终结果 | 根核或本核 stream 结束后执行 |
+| `init` | 生成单位元 state | 只定义数学初值 |
+| `update` | 吃原始 tile，推进 state | 数学定义在 Alg 层；常被 DDF 层实例化为本核 stream update |
+| `merge` | 合并两个已成形 state | 数学定义在 Alg 层；可被 DDF 层实例化为核内 tree、跨核 `cc.reduce`、ring 或 `on_arrive` merge |
+| `finalize` | 产生最终结果 | 必须在完整 state 完成后执行，不能提前进入 partial merge |
 
-`update` / `merge` 的区别是输入类型，不是“核内 / 核间”的硬绑定。`update` 吃原始 tile；`merge` 合并两个 state。核内和核间只是 lowering 位置。
+`update / merge` 的区别是输入类型，不是“核内 / 核间”的硬绑定：`update` 吃原始 tile，`merge` 合并两个 state。核内和核间只是 lowering 位置。
 
-### 1.3 `sum` 退化态
+### 1.3 `sum` 退化态与 `@attn_online_state` 满配态
 
 `sum` 是最简单的退化态：
 
@@ -64,48 +51,14 @@ merge    = sum_a + sum_b
 finalize = identity
 ```
 
-FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。这里的 `sum` 与 attention 的 `@attn_online_state` 共用同一个接口，差别只是是否需要 running-max rescale 和最终归一化。
+FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。
 
-### 1.4 `@attn_online_state` 满配态
+`@attn_online_state` 是满配态，state 为 `(m, l, acc)`：`m` 是 running max，`l` 是 running sum，`acc` 是未归一化的 weighted output accumulator。它的完整 `update / merge / finalize` 合同见 IR/硬件映射文档。附录只强调两点：
 
-`@attn_online_state` 的 state 是：
+1. `merge` 必须对两个 state 的 `m` 做 max 对齐，并对 `l/acc` 做 rescale 后合并；
+2. `finalize = acc / l` 只能在全局 state 完成后做，不能提前塞进 `update` 或 `merge`，否则会用 partial 分母归一化并破坏可合并性。
 
-```text
-state = (m, l, acc)
-```
-
-其中 `m` 是 running max，`l` 是 running sum，`acc` 是未归一化的 weighted output accumulator。
-
-`update` 吃一块 K/V tile：
-
-```text
-s    = Q · K_j^T
-m'   = max(m, rowmax(s))
-c    = exp(m - m')
-p    = exp(s - m')
-l'   = l * c + rowsum(p)
-acc' = acc * c + p · V_j
-```
-
-`merge` 合并两个局部 state：
-
-```text
-m   = max(m_a, m_b)
-c_a = exp(m_a - m)
-c_b = exp(m_b - m)
-l   = l_a * c_a + l_b * c_b
-acc = acc_a * c_a + acc_b * c_b
-```
-
-`finalize` 只在最后做一次：
-
-```text
-out = acc / l
-```
-
-`finalize` 不能提前塞进 `update` 或 `merge`，否则会用 partial 分母做归一化，并破坏 `merge` 的结合性。
-
-### 1.5 结合律、交换律与 reduction 语义档位
+### 1.4 结合律、交换律与 reduction 语义档位
 
 `merge` 的语义档位是拓扑自由度和到达顺序自由度的许可证。IR 应保留四档：
 
@@ -116,11 +69,9 @@ out = acc / l
 | `associative_reorderable` | 允许结合律重排，但不默认允许乱序 | 可选择不同 tree / k-ary tree |
 | `commutative_unordered` | 允许结合律 + 交换律，允许乱序到达与合并 | 可使用 `on_arrive` / counter / unordered collective |
 
-`pairwise_tree` 是 deterministic tree，不等同于 arbitrary associative reorder；它用于表达“允许树形相加，但要求固定树拓扑和可复现顺序”的场景。
+`pairwise_tree` 是 deterministic tree，不等同于 arbitrary associative reorder；它用于表达“允许树形相加，但要求固定树拓扑和可复现顺序”的场景。Verifier 检查合法性，cost model 选择拓扑。是否 bitwise deterministic 是语义约束，不应被后端隐式改变。
 
-Verifier 检查合法性，cost model 选择拓扑。是否 bitwise deterministic 是语义约束，不应被后端隐式改变。
-
-### 1.6 4 核 reduce tree 示例
+### 1.5 4 核 reduce tree 示例
 
 以四核 `@attn_online_state` state 合并为例：
 
@@ -140,18 +91,13 @@ c0 finalize
 
 这不是全员 barrier。每个 `wait(counter, N)` 只等待自己的直接 producer；无关核不参与。完成计数只说明“到了几个”，不提供 source identity；需要按来源消费的 allgather 还必须额外携带 source tag / segment id / epoch。
 
-### 1.7 Verifier 规则
+### 1.6 附录只保留的 verifier 边界
 
-`reduction_state` 相关 verifier 至少检查：
+详细 verifier 规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。附录只保留三条形式化边界：
 
-1. 沿 sharded 归约轴消费时，不能 materialize 完整轴后再归约；
-2. `merge` 的结合律 / 交换律声明必须和 collective lowering 匹配；
-3. state 大小必须恒定，不依赖归约轴长度；
-4. carried state 必须驻留 L1，不能被普通 double buffer 覆盖；
-5. `partial<axis,op>` 当 dense 用前必须经匹配的 `cc.reduce` 或合法解析；
-6. `write_notify` / `wait` 的 counter 阈值、slot、epoch 必须配平；
-7. 普通 reduce tree 的 dataflow 图必须无环；
-8. `ddf.ring` 需要按有限轮数展开验证：双缓冲、有限 rounds、最近邻依赖、slot/epoch 不冲突。
+1. state 大小必须恒定，不能依赖归约轴长度；
+2. `merge` 语义档位必须与拓扑、到达顺序和 deterministic 要求匹配；
+3. `finalize` 不得提前进入 partial merge，`partial<axis,op>` 当 dense 用前必须经匹配的 `cc.reduce` 或合法解析路径。
 
 ## 2. 架构与编程模型对照
 
@@ -189,13 +135,13 @@ GM / HBM 类全局内存仍可作为跨阶段 workspace。复杂 partial combine
 
 WSE 的 local DRAM 是每核私有，不能作为所有核共享的 global workspace。跨核数据交换必须通过远端 L1 写入、硬化 collective 或 event/notify 机制完成。
 
-因此，WSE 的 `cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.reduce` 在第二层 ddf IR 中是语义一等公民；在第三层 hardware / tile IR 中应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 或 runtime ABI hook，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
+因此，WSE 的 `cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.reduce` 在 DDF 层 IR 中是语义一等公民；在 HW 层 IR 中应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 或 runtime ABI hook，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
 
 ### 2.4 CUDA / Ascend C 中的全局 layout transform 与 WSE 的差异
 
 在 CUDA / Ascend C 中，transpose、tensor broadcast、reshape 这类 layout 或 shape 变换，即使涉及跨 block 或跨 AI Core 的数据重排，也通常可以借助 GM / global memory 作为中转。一个 kernel 可以写出新的 layout，后续 kernel 再读取新的 layout。
 
-WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此，任何会改变元素 owner core 的 layout transform 都不能被隐藏为普通 tensor op，而必须显式进入 movement IR。这个差异是 WSE 必须区分第一层 tensor 语义、第二层 distributed movement 语义和第三层硬件 NoC 指令的原因之一。
+WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此，任何会改变元素 owner core 的 layout transform 都不能被隐藏为普通 tensor op，而必须显式进入 movement IR。这个差异是 WSE 必须区分 Alg 层 tensor 语义、DDF 层 distributed movement 语义和 HW 层硬件 NoC 指令的原因之一。
 
 ### 2.5 Groq
 
@@ -241,8 +187,8 @@ Prefill 离开 decode 的 batch=1 / reuse=1 regime。激活 M 轴变大后，权
 
 需要补充的能力：
 
-1. 第一层 DSL 把 batch / sequence 的 M 轴 placement 列为一等放置选择；
-2. 第二层 ddf 增加或完善 `ddf.ring`，表达 nearest-neighbor ring / compute-shift；
+1. Alg 层 DSL 把 batch / sequence 的 M 轴 placement 列为一等放置选择；
+2. DDF 层增加或完善 `ddf.ring`，表达 nearest-neighbor ring / compute-shift；
 3. verifier 对 ring 做有限轮展开检查，而不是把物理环直接判成死锁；
 4. cost model 从 decode 的 S0-bound 模型切到 `max(S0, S1, S2)`，并识别 S2 上关键路径；
 5. 长 seq attention 需要 ring / striped / zig-zag 负载均衡，避免 causal 三角形拖尾。
@@ -259,7 +205,7 @@ MoE top-k routing 是数据依赖 dispatch，不是 `reduction_state` 本身。�
 - 条件流式加载选中 expert 权重；
 - 多个 expert 的 gated partial 可折进同一次 `cc.reduce @sum`。
 
-一期可以先不实现完整动态 dispatch，但需要把它作为独立扩展点保留，避免把数据依赖 selection 误归入“三类 L1 容量溢出”。
+一期可以先不实现完整动态 dispatch，但需要把它作为独立扩展点保留，避免把数据依赖 selection 误归入“三类本核 L1 容量溢出”。
 
 ### 3.3 Token-level dynamic dispatch
 

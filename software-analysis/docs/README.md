@@ -6,7 +6,7 @@
    主文档，回答 WSE 架构对算子语言的新诉求。先读这里。
 
 2. [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)
-   第二层 ddf IR 与第三层 hardware / tile IR 的语义、verifier 和 lowering 规范。
+   DDF 层 IR 与 HW 层 IR 的语义、verifier 和 lowering 规范。
 
 3. [wse_operator_examples.md](./wse_operator_examples.md)
    FFN / FlashAttention / Ring / DeepSeek decode 示例，用统一模板验证主文档抽象。
