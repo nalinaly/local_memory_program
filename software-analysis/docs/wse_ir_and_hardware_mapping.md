@@ -30,6 +30,21 @@ ddf 的性能背景是三条流水：
 
 ddf 不把跨核通信退化成普通 load/store。`cc.allgather`、`cc.reduce`、`cc.broadcast`、`cc.multicast` 等 op 是第二层语义一等公民，并通过 lowering contract 映射到第三层硬件 collective、collective DMA、runtime ABI hook 或 fallback `write_notify`。
 
+### 1.1 Layering Contract：L0 / L1 / L2 / L3
+
+本文将 WSE 算子表达区分为四个概念层次：
+
+| 层次 | 角色 | 允许表达 | 不允许混入 |
+|---|---|---|---|
+| L0 数学规格层 | reference semantics，只说明目标结果 | `O = softmax(QK^T)V`、`LayerNorm(x)` 这类数学目标 | 可执行 IR、placement、NoC、slot、DMA |
+| L1 算子算法语义层 | 算子作者表达算法结构和分布式张量意图 | tensor shape、placement intent、stream axis、tile map、`reduction_state` 的 `fields/init/update/merge/finalize/semantic_tier` | NoC collective、core id、remote L1、slot、counter、epoch、`on_arrive`、DMA、prefetch、硬件 intrinsic |
+| L2 distributed dataflow IR | 根据 L1 placement 与 `reduction_state` 合同生成核内 / 核间 dataflow | local stream、local update、cross-core merge、`cc.reduce/allgather/broadcast/multicast/alltoall/permute`、`ddf.redistribute`、event / slot / counter / epoch | 从 opaque high-level op 自动发明 reduction algorithm |
+| L3 hardware / tile IR | 将 L2 dataflow lowering 到硬件动作 | local tile compute、local transpose / broadcast、local DRAM load、prefetch、DMA、`hw.noc.*`、`write_notify`、`wait_counter`、programmable merge、runtime hook | 重新决定 `partial` 如何解析或把 movement 隐式改写为普通 load/store |
+
+`softmax`、`attention`、`flash_attention`、`layernorm`、`rmsnorm` 可以作为 L0 数学规格、库模板名称或注释出现，但不作为 L1 DSL primitive，也不作为 L2 ddf opaque op。进入 L2 前，它们必须展开为 map、stream、`reduction_state`、placement 和 movement 可见结构。
+
+一句话口径：`reduction_state` 的数学合同属于 L1 算子算法语义层；L2 distributed dataflow IR 根据 placement、semantic tier 和 consumer demand，将该合同实例化为 local stream update、cross-core merge、collective movement 和 event-driven pipeline；L3 hardware / tile IR 再用具体硬件指令实现 L2 的 compute、communication 和 synchronization。
+
 ## 2. Memory Space
 
 ddf 类型必须区分 memory space，因为 WSE 没有算子内部可随意使用的 global workspace。
@@ -192,41 +207,129 @@ Tensor broadcast 与 NoC broadcast 是两个不同概念：
 
 ## 5. reduction_state Declaration
 
-`reduction_state` 是 online reduction monoid。任何必须看完整轴才能出结果的算子，都必须通过它表达为恒定大小 state 的在线归约。
+`reduction_state` 是 L1 算子算法语义层的数学合同。任何必须看完整轴才能出结果、但不能 materialize 完整轴的算子，都必须在 L1 把在线归约合同显式定义出来；L2 只能实例化该合同，不能从 opaque `softmax` / `attention` 公式中自动发明它。
+
+### 5.1 L1 schema
 
 声明形态：
 
 ```mlir
-ddf.reduce_op @name attributes {
-  state = ...
-  init()              -> state
-  update(state, tile) -> state
-  merge(state, state) -> state
-  finalize(state)     -> result
+ddf.reduction_state @name {
+  fields = (...)
+
+  init() -> state {
+    ...
+  }
+
+  update(%state, %tile_inputs...) -> %state_next {
+    ...
+  }
+
+  merge(%state_a, %state_b) -> %state_out {
+    ...
+  }
+
+  finalize(%state) -> %out {
+    ...
+  }
+
+  semantic_tier = ...
+  state_memory = l1
+  finalize_timing = after_full_reduction
 }
 ```
 
+这个 schema 表达 L1 数学合同，不包含 core id、remote L1、slot、counter、epoch、NoC、DMA 或 prefetch。
+
 四个 operation 的职责：
 
-| Operation | 语义 | 主要部署轴 |
+| Operation | 语义 | L2 典型实例化 |
 |---|---|---|
-| `init` | 生成单位元 state | 本核 |
-| `update` | 吃原始 tile，推进 state | 容量 streaming |
-| `merge` | 合并两个已成形 state | 分布 reduction |
-| `finalize` | 产生最终结果 | 归约完成后 |
+| `init` | 生成单位元 state | 本核 state 初始化 |
+| `update` | 吃原始 tile，推进 state | `ddf.stream` 内的 local update |
+| `merge` | 合并两个已成形 state | `cc.reduce`、tree / ring merge、`on_arrive` handler |
+| `finalize` | 产生最终结果 | 归约完成后本地 finalize |
 
 合法性要求：
 
 - state 大小必须恒定，不得随归约轴长度增长。
 - `merge` 必须声明语义档位：`strict_ordered`、`pairwise_tree`、`associative_reorderable` 或 `commutative_unordered`。
 - 允许编译器换 reduce tree 至少需要结合律；允许运行时乱序到达并合并还需要交换律或明确 unordered 语义。
-- `finalize` 与 `merge` 正交。以 online softmax 为例，`merge` 中做 running-max rescale，最终 `acc / l` 只在 `finalize` 里做。
+- `finalize` 与 `merge` 正交。对于 attention 的在线 state，`merge` 中做 running-max rescale，最终 `acc / l` 只在 `finalize` 里做。
 - 四个 operation 的 body 是本地 tile compute，不包含命令式跨核 send / wait。
 
 典型实例：
 
 - `sum`：退化态，`merge = a + b`，`finalize` 为空或 identity。
-- `online_softmax`：满配态，state 包含 `m,l,acc`，`merge` 需要 max 对齐和 rescale，`finalize = acc / l`。
+- `@attn_online_state`：多字段 state，包含 `m,l,acc`，`merge` 需要 max 对齐和 rescale，`finalize = acc / l`。
+
+### 5.2 FlashAttention 的 `@attn_online_state`
+
+以 FlashAttention 为例，L0 数学规格可以写作：
+
+```text
+O = softmax(QK^T)V
+```
+
+这只是 reference semantics，不是 L1 DSL primitive，也不是 L2 ddf opaque op。L1 需要显式定义 `@attn_online_state`：
+
+```text
+fields = (m, l, acc)
+
+init:
+  m = -inf
+  l = 0
+  acc = 0
+
+update(state, Q, K_tile, V_tile):
+  score = Q · K_tile^T
+  m_new = max(m, rowmax(score))
+  old_scale = exp(m - m_new)
+  p = exp(score - m_new)
+  l_new = l * old_scale + rowsum(p)
+  acc_new = acc * old_scale + p @ V_tile
+  return (m_new, l_new, acc_new)
+
+merge(state_a, state_b):
+  m = max(m_a, m_b)
+  l = l_a * exp(m_a - m) + l_b * exp(m_b - m)
+  acc = acc_a * exp(m_a - m) + acc_b * exp(m_b - m)
+  return (m, l, acc)
+
+finalize(state):
+  out = acc / l
+```
+
+`@attn_online_state` 是 L1 显式定义的 `reduction_state` symbol，不是 L1 的 high-level softmax primitive，也不是 L2 的 opaque online-softmax builtin。
+
+### 5.3 L2 实例化方式
+
+单核容量 streaming 只实例化 L1 state 的 `init/update/finalize`：
+
+```mlir
+%state0 = ddf.reduce.init @attn_online_state
+
+%state1 = ddf.stream axis=Sk, carry=%state0 {
+^tile(%j, %state):
+  %K_tile, %V_tile = ddf.move.dram_to_l1 %K[%j], %V[%j]
+  %state_next = ddf.reduce.update @attn_online_state
+                  %state, %Q, %K_tile, %V_tile
+  ddf.yield %state_next
+}
+
+%out = ddf.reduce.finalize @attn_online_state %state1
+```
+
+跨核 KV shard 先产生每核局部 state，再用 L1 的 `merge` 合同做 cross-core state merge：
+
+```mlir
+%merged = ddf.cc.reduce %state_partial
+          { state = @attn_online_state,
+            topology = tree_or_ring,
+            semantic_tier = pairwise_tree }
+```
+
+这里的 `ddf.reduce.update @attn_online_state` 和 `ddf.cc.reduce {state=@attn_online_state}` 都是对 L1 已定义合同的实例化调用，不是高层 attention / softmax op。
 
 ## 6. Movement Ops
 
@@ -303,12 +406,14 @@ lowering 倾向：
 
 ```mlir
 %y = ddf.cc.reduce %partial, @sum, out=repl
-%s = ddf.cc.reduce %state, @online_softmax, out=repl
+%s = ddf.cc.reduce %state
+     { state = @attn_online_state, out = repl }
 ```
 
 规范：
 
-- `cc.reduce` 不是 `merge` 本身。`merge` 是本地算术 operation；`cc.reduce` 是把 `merge` 铺到拓扑上的通信框架。
+- `cc.reduce` 不是 `merge` 本身。`merge` 是 L1 `reduction_state` 的本地算术 operation；`cc.reduce` 是把该 `merge` 铺到拓扑上的通信框架。
+- `state=@attn_online_state` 表示使用 L1 已定义的 multi-field state merge，不表示普通硬件 sum reduce。
 - `out=repl` 表示 all-reduce：reduce 到根，再广播回 group。
 - `out=shard<n>` 表示 reduce-scatter：合并后按输出轴散开。
 - decode 默认小 residual / hidden 结果常解析为 `repl`，避免层间再 gather。
@@ -465,7 +570,7 @@ Verifier 只判断合法性和安全性，不做性能选择。
 1. **memory space 合法**：计算只读写本核 L1；`local_dram` 必须先进入 L1；`batch` 不作为内部 workspace。
 2. **placement closure**：`partial<axis, op>` 被 dense / repl consumer 消费前，必须经匹配的 `cc.reduce`、reduce-scatter 或合法 `reduction_state.merge` 路径解析；`shard<axis>` 若被需要 `repl` 的 consumer 消费，必须经 `cc.allgather`、broadcast / multicast 派生路径，或将 consumer 改写为 shard-aware。不得把 `partial` 仅通过 `cc.allgather` 当作最终 dense value 使用；`cc.allgather` 可以收集多个 partial 作为后续 reduce 的输入，但它本身不是 partial 的最终解析语义。
 3. **no full-axis materialization**：沿归约轴必须看完整轴的算子，必须经 online `reduction_state`，不得先 materialize 完整轴。
-4. **reduction_state legality**：state 恒定大小；`merge` 的语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 可结合性。
+4. **reduction_state legality**：L1 state 合同必须定义 `fields/init/update/merge/finalize/semantic_tier`；state 恒定大小；`merge` 的语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 可结合性。
 5. **L1 residency**：标为 `l1` 的激活、中间值、reduction state 不能隐式 spill 到 `local_dram`。
 6. **counter 配平**：每个 `wait(counter,N)` 的 counter 恰由 N 个 producer 递增。
 7. **slot 生命周期**：slot depth 覆盖最大 outstanding；producer 不覆盖未消费 slot；consumer 不读未 ready slot。
@@ -487,9 +592,9 @@ Verifier 只判断合法性和安全性，不做性能选择。
 
 - `k.matmul` -> tile GEMM / Stream-K 变体；
 - vector ops -> vector tile kernel；
-- `reduce.update @online_softmax` -> online-softmax tile kernel；
+- `reduce.update @attn_online_state` -> local attention-state tile update；
 - `reduce.merge @sum` -> 本地 add / reduce add；
-- `reduce.merge @online_softmax` -> max 对齐、rescale、accumulate。
+- `reduce.merge @attn_online_state` -> max 对齐、rescale、accumulate。
 
 ### 10.2 `load_dram` / `prefetch`
 
@@ -565,19 +670,22 @@ cc.allgather
 cc.reduce @sum
   -> hw.noc.reduce(op=sum) 或 fixed tree / k-ary tree
 
-cc.reduce @online_softmax
-  -> programmable reduce tree / runtime hook
-  -> 每个节点执行 registered merge
+cc.reduce @attn_online_state
+  -> programmable merge tree / runtime hook
+  -> write_notify + local merge fallback
+  -> 每个节点执行 L1 registered merge
 ```
 
-`hw.noc.reduce(op=sum)` 这类硬化 reduce 更适合 `sum`、`max`、`min` 等硬件原生归约。对于 `online_softmax.merge` 这类带 running max、rescale 和多字段 state 的 user-defined merge，第三层通常需要 programmable merge node、runtime hook，或 lowering 成 `write_notify + local merge` 的 reduce tree，而不应假设硬件 reduce 指令天然支持任意用户自定义 merge。
+`hw.noc.reduce(op=sum)` 这类硬化 reduce 更适合 `sum`、`max`、`min` 等硬件原生归约。对于 `@attn_online_state.merge` 这类带 running max、rescale 和多字段 state 的 user-defined merge，第三层通常需要 programmable merge node、runtime hook，或 lowering 成 `write_notify + local merge` 的 reduce tree。除非硬件显式支持该 state merge，不应假设它可以直接 lowering 到普通 `hw.noc.reduce(op=sum)`。
 
-| reduction 类型 | 可能 lowering |
-|---|---|
-| `sum` / `max` / `min` | `hw.noc.reduce` 或硬化 collective |
-| deterministic pairwise sum | 固定拓扑 `hw.noc.reduce` 或显式 tree |
-| `online_softmax.merge` | programmable merge node / runtime hook / `write_notify + local merge` |
-| arbitrary user-defined merge | 需要 verifier 判断是否可 lowering；否则 fallback |
+| L2 op | L1 semantic contract | L3 possible lowering |
+|---|---|---|
+| `cc.reduce @sum` | scalar / vector sum | `hw.noc.reduce(op=sum)` / fixed tree / notify fallback |
+| `cc.reduce @max` | scalar / vector max | `hw.noc.reduce(op=max)` / fixed tree / notify fallback |
+| `cc.reduce @attn_online_state` | multi-field state merge with rescale | programmable merge node / runtime hook / `write_notify + local merge` |
+| `cc.allgather shard` | shard -> repl movement | `hw.noc.allgather` / multicast / ring / notify fallback |
+| `cc.broadcast` | cross-core L1 payload movement | `hw.noc.broadcast` / multicast / notify fallback |
+| arbitrary user-defined merge | L1-defined merge body and semantic tier | verifier 判断可 lowering；否则 fallback |
 
 Fallback 路径是合法设计的一部分，不表示语义失败。它只说明当前硬件 collective 不能直接承接该 merge body 或地址形态。
 
@@ -587,7 +695,7 @@ Fallback 路径是合法设计的一部分，不表示语义失败。它只说�
 
 - `k.matmul` -> tile GEMM / Stream-K 变体；
 - vector ops -> vector tile kernel；
-- `reduce.update @online_softmax` -> online-softmax tile kernel；
+- `reduce.update @attn_online_state` -> local attention-state tile update；
 - `move.dram_to_l1` / `prefetch` -> DMA / load pipeline；
 - buffer depth -> double / triple buffer allocation。
 

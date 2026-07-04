@@ -24,7 +24,7 @@
 - **online**：state 大小不随归约轴长度增长，不能 materialize 完整归约轴。
 - **monoid**：`merge` 至少满足结合律，并有单位元；若声明可交换，编译器可进一步利用乱序到达。
 
-它不是只服务 attention 的特殊机制。`sum`、`online_softmax`、RMSNorm 的平方和都可以落在同一接口上，只是 state 和 `finalize` 不同。
+它不是只服务 attention 的特殊机制。`sum`、`@attn_online_state`、RMSNorm 的平方和都可以落在同一接口上，只是 state 和 `finalize` 不同。
 
 ### 1.2 四个 operation
 
@@ -64,11 +64,11 @@ merge    = sum_a + sum_b
 finalize = identity
 ```
 
-FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。这里的 `sum` 与 attention 的 `online_softmax` 共用同一个接口，差别只是是否需要 running-max rescale 和最终归一化。
+FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。这里的 `sum` 与 attention 的 `@attn_online_state` 共用同一个接口，差别只是是否需要 running-max rescale 和最终归一化。
 
-### 1.4 `online_softmax` 满配态
+### 1.4 `@attn_online_state` 满配态
 
-`online_softmax` 的 state 是：
+`@attn_online_state` 的 state 是：
 
 ```text
 state = (m, l, acc)
@@ -122,7 +122,7 @@ Verifier 检查合法性，cost model 选择拓扑。是否 bitwise deterministi
 
 ### 1.6 4 核 reduce tree 示例
 
-以四核 `online_softmax` state 合并为例：
+以四核 `@attn_online_state` state 合并为例：
 
 ```text
 c0 <- c1

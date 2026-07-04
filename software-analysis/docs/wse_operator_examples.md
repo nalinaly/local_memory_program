@@ -1,379 +1,614 @@
-# WSE 算子示例：FFN / FlashAttention / Ring / DeepSeek
+# WSE 算子示例 Casebook
 
-## 1. 示例文档定位
+## 1. 示例文档定位与阅读方式
 
-本文用 FFN、FlashAttention、Ring / KV shard 三个代表场景验证主文档中的语言要求，并用 DeepSeek decode 一层做真实模型映射。它不重复硬件背景、主文档总论或完整 ddf IR 规范；IR 细节见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)，`reduction_state` 形式化见 [wse_appendix_and_open_issues.md](./wse_appendix_and_open_issues.md)。
+本文是 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md) 的示例手册，不是新的设计说明，也不是算法教程。每个示例从 L0 数学规格或 L1 算子算法语义出发，展示 placement propagation 如何产生 `shard`、`partial` 或 owner-changing，L2 ddf IR 如何显式表达 movement / reduction / event，L3 如何 lowering 到 local tile compute、DMA、NoC collective 或 fallback `write_notify`。
 
-三个场景的共同问题是：L1 放不下某类操作数时，沿哪根轴切，产生什么 placement / partial，用什么 `reduction_state` 和 movement 消解。
+本文中 `softmax` / `attention` 只作为 L0 reference semantics 或算法场景名出现，不作为 L1 DSL primitive，也不作为 L2 opaque op。进入 L2 前，相关语义必须展开为 `reduction_state`、stream、placement 与 movement。
 
-## 2. 统一分析模板
+每个 Case 使用压缩模板：
 
-每个场景按以下问题组织：
+- L0 数学规格 / 目标语义；
+- L1 算子算法语义；
+- 输入 dtensor / placement；
+- placement propagation / owner mapping；
+- L2 ddf IR；
+- verifier 命中规则；
+- L3 hardware lowering；
+- 对应 IR 规则。
 
-1. 放不下什么？
-2. 切哪根轴？
-3. placement 如何表达？
-4. 是否产生 partial？
-5. 使用什么 `reduction_state`？
-6. 使用什么 movement？
-7. 第二层 ddf IR 如何表达？
-8. 第三层如何 lowering？
-9. verifier 检查什么？
-10. cost model 关注什么？
-11. 该场景证明了哪条语言要求？
+## 2. 基础 IR 规则示例
 
-## 3. FFN：权重过大
+### Case 2.1：matmul split-k 产生 `partial<k,sum>`
 
-### 3.1 场景结论
+L0 数学规格 / 目标语义：`Y = X @ W`。
 
-decode 纯权重路径中，激活很小，主要压力是权重。FFN 的典型权重如 expert `w1/w3[3072,7168]`、`w2[7168,3072]` 需要 weight-stationary 摊到多核；切完后权重本身是 `shard`，不是 `partial`。只有沿收缩轴切计算时，输出才成为 `partial`。
+L1 算子算法语义：沿收缩轴 `k` 切权重和计算，每核只产生一段 partial sum。`sum` 是退化的 `reduction_state`。
 
-| 问题 | 答案 |
-|---|---|
-| 放不下什么 | 权重 |
-| 切哪根轴 | split-k 切收缩轴，或 split-n 切输出轴 |
-| placement | 权重 `shard<k>` 或 `shard<n>`；激活默认 `repl@l1` 或 derived shard |
-| 是否产生 partial | split-k 产生 `partial<k,sum>`；split-n 本身不产生 sum partial |
-| `reduction_state` | `sum` 退化态 |
-| movement | split-k 用 `cc.reduce`；split-n 可能把通信压力前移为输入激活 `cc.allgather`，或要求 consumer shard-aware |
-
-### 3.2 split-k 与 split-n
-
-`out = h · w2^T`，`w2[hidden, inter]` 有两种主要切法：
-
-- **split-k**：切收缩轴 inter。每核算出 hidden 的部分和，输出是 `partial<inter,sum>`，末端一次 `cc.reduce @sum`。
-- **split-n**：切输出轴 hidden。每核算最终 hidden 片段，输出是 `shard<hidden>`，本身不产生 sum partial。
-  如果 `w2` 的输入 `h` 来自上游 inter shard，而当前 down projection 需要完整 inter 参与本地收缩，则编译器需要在 `h` 上推导 `cc.allgather`，或选择改写成 shard-aware 的 down projection。
-
-用户第一层只表达权重 placement 意图，不手写 `allgather`、`reduce`、`send` 或 `wait`。collective 是第二层 ddf 的 derived op。
-
-### 3.3 ddf IR 摘要
-
-策略 A，split-k：
-
-```mlir
-%yp = ddf.stream axis=inter, carry=%partial0 {
-^stage(%i, %acc):
-  %w1t, %w3t, %w2t = ddf.move.dram_to_l1 ...
-  %g = ddf.k.matmul %x, %w1t
-  %u = ddf.k.matmul %x, %w3t
-  %h = ddf.k.swiglu %g, %u
-  %acc1 = ddf.k.matmul %h, %w2t { acc=%acc }
-  ddf.yield %acc1
-}
-%out = ddf.cc.reduce %yp, @sum, out=repl
-```
-
-策略 B，split-n：
-
-```mlir
-%h = ddf.stream axis=inter { ... } : shard<inter>@l1
-%hf = ddf.cc.allgather %h { async } : repl@l1
-%y = ddf.stream axis=inter, carry=ddf.zero {
-^tile(%j, %acc):
-  %w2t = ddf.move.dram_to_l1 %w2[hidden, inter[%j]]
-  ddf.yield ddf.k.matmul %hf[inter[%j]], %w2t { acc=%acc }
-}
-```
-
-这里的 `cc.allgather` 是 placement propagation 与 consumer demand 推导的第二层语义 op，用来解析 `shard<inter>` 输入供本地收缩使用；它不是 `partial<axis,op>` 的最终解析语义。第三层可 lower 到硬件 bulk allgather / broadcast / multicast，prefill 大 payload 时也可 lower 到 tiled / ring，fallback 才是 `write_notify` 点对点数据流。
-
-### 3.4 第三层 lowering
-
-| 第二层 op | 第三层实现倾向 |
-|---|---|
-| `ddf.k.matmul` | tile GEMM / Stream-K 变体 |
-| `move.dram_to_l1` | local DRAM -> L1 DMA / prefetch + double buffer |
-| `cc.reduce @sum` | `hw.noc.reduce(op=sum)`、fixed tree / k-ary tree，或 fallback notify tree |
-| `cc.allgather` | `hw.noc.allgather` / broadcast / multicast / runtime ABI hook，fallback `write_notify` |
-
-### 3.5 verifier 与 cost model
-
-Verifier 检查：
-
-- `partial<k,sum>` 当 dense 用前必须经 `cc.reduce`。
-- `h` 若由 `cc.allgather` 流式消费，source tag / epoch / slot 必须配平。
-- 中间激活和 partial state 驻留 L1，不隐式 spill 到 local DRAM。
-
-Cost model 比较：
-
-- split-k 的末端 reduce 搬小结果；
-- split-n 的前端 allgather 搬中间激活；
-- collective 是否能藏在下一段权重 S0 加载下。
-
-### 3.6 证明的语言要求
-
-FFN 证明了 placement 会推出 collective。`sum` 退化态、`partial` 类型、`cc.reduce`、shard movement 和硬件 collective lowering 都是必要表达面。
-
-## 4. FlashAttention：中间值过大
-
-### 4.1 场景结论
-
-FlashAttention 的问题不是权重，而是中间分数矩阵 `S=QK^T` 放不下 L1。解决方式是沿 softmax reduction axis streaming，不 materialize 完整 score matrix。
-
-| 问题 | 答案 |
-|---|---|
-| 放不下什么 | 中间值 `QK^T` |
-| 切哪根轴 | softmax reduction axis，通常是 KV / Sk 轴 |
-| placement | Q 通常 `repl@l1`；K/V 可在本核 local DRAM 中 stream |
-| 是否产生 partial | 单核容量 streaming 不产生跨核 partial |
-| `reduction_state` | `online_softmax` 满配态 |
-| movement | `ddf.stream` |
-
-### 4.2 online_softmax state
-
-`online_softmax` 的 state 通常是：
+输入 dtensor / placement：
 
 ```text
-state = (m, l, acc)
+X : [M, K], repl@l1
+W : [K, N], shard<k>@local_dram
+Yp: [M, N], partial<k,sum>@l1
 ```
 
-其中：
-
-- `m` 是 running max；
-- `l` 是 running sum；
-- `acc` 是未归一化的 weighted output accumulator。
-
-`update` 吃一块 logits 和 values，做 running-max rescale；`finalize` 最后做 `acc / l`。`merge` 用于跨核或跨段 state 合并，但单核 Flash 内核可以只使用 `update` 和 `finalize`。
-
-### 4.3 ddf IR 摘要
+L2 ddf IR：
 
 ```mlir
-%st0 = ddf.reduce.init @online_softmax
-%st = ddf.stream axis=Skv, carry=%st0 {
-^blk(%j, %s):
-  %Kb, %Vb = ddf.move.dram_to_l1 %K[%j], %V[%j]
-  %s1 = ddf.reduce.update @online_softmax, %s, (%Q, %Kb, %Vb), %scale
-  ddf.yield %s1
-}
-%O = ddf.reduce.finalize @online_softmax, %st
+%yp = ddf.k.matmul %x, %w_k
+      : repl@l1, shard<k>@l1 -> partial<k,sum>@l1
+
+%y = ddf.cc.reduce %yp, @sum, out=repl
 ```
 
-这个片段没有 `cc.*`。这是容量 streaming 轴的纯态。真实 decode 如果 KV cache 本身跨核 shard，则每核先运行这段 per-core Flash，再用第三个场景中的 `cc.reduce @online_softmax` 合并各核 state。
+verifier 命中规则：
 
-### 4.4 第三层 lowering
+- `partial<k,sum>` 被 dense / repl consumer 使用前必须由 `cc.reduce @sum` 或 reduce-scatter 解析。
+- `local_dram` 权重必须先通过 `move.dram_to_l1` / `prefetch` 进入本核 L1。
 
-第三层是单核在线 softmax tile kernel：
+L3 hardware lowering：`ddf.k.matmul` lowering 为 tile GEMM；`cc.reduce @sum` 可 lowering 到 `hw.noc.reduce(op=sum)`、固定树或 notify fallback。
 
-- `move.dram_to_l1` 预取 K/V tile；
-- `k.matmul` 计算局部 logits；
-- vector ops 做 row max、exp、row sum；
-- accumulator 按 running max rescale；
-- buffer depth 用 double / triple buffer 吸收 DRAM 波动。
+对应 IR 规则：placement closure、`partial` 解析、`cc.reduce` lowering contract、L1 residency。
 
-### 4.5 verifier 与 cost model
+### Case 2.2：matmul split-n 产生 `shard<n>` 而非 partial
 
-Verifier 检查：
+L0 数学规格 / 目标语义：`Y = X @ W`。
 
-- 不允许 materialize 完整 `QK^T`；
-- `online_softmax` state 大小恒定；
-- carried state 驻留 L1；
-- `finalize` 与 `merge` 不混淆。
+L1 算子算法语义：沿输出轴 `n` 切权重，每核计算最终输出列段。该切法本身不欠一次 sum reduce。
 
-Cost model 关注：
+输入 dtensor / placement：
 
-- KV tile 大小；
-- prefetch distance；
-- L1 buffer depth；
-- `update` 是否能与 K/V S0 流重叠。
+```text
+X : [M, K], repl@l1
+W : [K, N], shard<n>@local_dram
+Y : [M, N], shard<n>@l1
+```
 
-### 4.6 证明的语言要求
+L2 ddf IR：
 
-FlashAttention 证明了 `reduction_state` 是 full-axis op 在线化的核心。它也证明了 streaming 的根因可以只是容量，而不一定是跨核通信。
+```mlir
+%w_n = ddf.move.dram_to_l1 %w_shard_n
+%y_n = ddf.k.matmul %x, %w_n
+       : repl@l1, shard<n>@l1 -> shard<n>@l1
+```
 
-## 5. Ring / KV shard：输入或 KV cache 过大
+如果后继 consumer 需要完整 `Y`，placement propagation 再派生 movement：
 
-### 5.1 场景结论
+```mlir
+%y_repl = ddf.cc.allgather %y_n
+          { axis = n, group = %mesh }
+```
 
-当 KV cache 或 Q/K/V 输入本身放不下单核时，需要沿 seqlen 轴切到多核。每核内部仍运行 FlashAttention 的在线 update；外层 movement 决定 KV 段如何跨核参与计算，或各核 state 如何合并。
+verifier 命中规则：`shard<n>` 到 `repl` 是 movement demand，不是 partial reduce；`cc.allgather` 不做算术 combine。
 
-| 问题 | 答案 |
+L3 hardware lowering：`cc.allgather` 可 lowering 到 `hw.noc.allgather`、broadcast / multicast 组合、ring / tiled stream，或 fallback `write_notify`。
+
+对应 IR 规则：`shard` 与 `partial` 区分、consumer demand 派生 movement、`cc.allgather` 不默认普通 load/store。
+
+### Case 2.3：不能用 allgather 把 partial 当作最终 dense value
+
+L0 数学规格 / 目标语义：split-k matmul 的最终值是所有 `k` shard partial 的 sum。
+
+L1 算子算法语义：partial 是一笔未完成的算术债务。收集 partial 片段不等于完成归约。
+
+L2 ddf IR：
+
+```mlir
+%partials = ddf.cc.allgather %yp
+            { axis = k, group = %mesh }
+            : partial<k,sum>@l1 -> repl_of_partials@l1
+
+%y = ddf.reduce.local %partials, @sum
+     : repl_of_partials@l1 -> repl@l1
+```
+
+更直接的合法写法通常是：
+
+```mlir
+%y = ddf.cc.reduce %yp, @sum, out=repl
+```
+
+verifier 命中规则：`cc.allgather` 可以收集多个 partial 作为后续 reduce 输入，但它本身不是 partial 的最终解析语义。
+
+L3 hardware lowering：若使用 `cc.reduce @sum`，可走硬化 reduce；若先 gather 再 local reduce，则 allgather 和本地 reduce 都必须显式存在。
+
+对应 IR 规则：placement closure、partial debt、allgather movement 与 reduce arithmetic 的边界。
+
+### Case 2.4：owner-preserving transpose
+
+L0 数学规格 / 目标语义：`Y[j,i] = X[i,j]`。
+
+L1 算子算法语义：只改变每核本地 tile 的逻辑轴顺序，不改变元素 owner core。
+
+输入 dtensor / placement：
+
+```text
+X: [M, N], placement = shard(axis=0)
+Y: [N, M], placement = shard(axis=1)
+```
+
+placement propagation / owner mapping：
+
+```text
+owner_in(X[i,j]) == owner_out(Y[j,i])
+```
+
+L2 ddf IR：
+
+```mlir
+%y = ddf.local_transpose %x
+     { perm = [1, 0] }
+```
+
+verifier 命中规则：local / layout-only transform 必须 owner-preserving。
+
+L3 hardware lowering：local tile transpose、view / stride change 或本地 copy，不发起跨核 movement。
+
+对应 IR 规则：owner-preserving shape/layout transform、local transpose、禁止隐式 redistribution。
+
+### Case 2.5：owner-changing transpose
+
+L0 数学规格 / 目标语义：`Y[j,i] = X[i,j]`。
+
+L1 算子算法语义：输出 placement 要求元素换 owner，不能作为普通 transpose lowering。
+
+输入 dtensor / placement：
+
+```text
+X: [M, N], placement = shard(axis=0)
+Y: [N, M], placement = shard(axis=0)
+```
+
+placement propagation / owner mapping：
+
+```text
+owner_in(X[i,j]) != owner_out(Y[j,i])
+```
+
+L2 ddf IR：
+
+```mlir
+%t = ddf.local_transpose %x
+     { perm = [1, 0] }
+
+%y = ddf.redistribute %t
+     { from = shard(axis=1), to = shard(axis=0) }
+```
+
+verifier 命中规则：owner-changing transform 必须显式包含 `ddf.redistribute`、`cc.alltoall`、`cc.permute` 或等价 movement。
+
+L3 hardware lowering：优先使用可匹配地址规律的 NoC / collective path；不满足时用 `write_notify` + slot / counter fallback。
+
+对应 IR 规则：owner-changing transform、redistribution 显式化、NoC movement 不能隐式依赖 GM / global memory。
+
+### Case 2.6：owner-preserving tensor broadcast
+
+L0 数学规格 / 目标语义：`y[i,k] = x[i]`。
+
+L1 算子算法语义：tensor broadcast 是 shape 语义；当生成本核输出 shard 所需输入已在本核时，可 local lowering。
+
+输入 dtensor / placement：
+
+```text
+x: [M, 1], placement = shard(axis=0)
+y: [M, N], placement = shard(axis=0)
+```
+
+L2 ddf IR：
+
+```mlir
+%y = ddf.local_broadcast %x
+     { from_shape = [M, 1], to_shape = [M, N] }
+```
+
+verifier 命中规则：本核必须拥有生成本地 output shard 所需的 `x`。
+
+L3 hardware lowering：local vector / tile broadcast，不使用 NoC。
+
+对应 IR 规则：tensor broadcast 与 NoC broadcast 区分、owner-preserving local broadcast。
+
+### Case 2.7：owner-changing tensor broadcast
+
+L0 数学规格 / 目标语义：`y[i,k] = x[i]`，输出需要 replica。
+
+L1 算子算法语义：每核原本只拥有 `x` 的一段，但输出要求每核拥有完整 `[M,N]`，因此必须先 movement。
+
+输入 dtensor / placement：
+
+```text
+x: [M, 1], placement = shard(axis=0)
+y: [M, N], placement = repl
+```
+
+L2 ddf IR：
+
+```mlir
+%x_repl = ddf.cc.allgather %x
+          { axis = M, group = %mesh }
+
+%y = ddf.local_broadcast %x_repl
+     { from_shape = [M, 1], to_shape = [M, N] }
+```
+
+verifier 命中规则：owner-changing tensor broadcast 不能隐式 lowering 为普通 shape op；movement 必须显式出现。
+
+L3 hardware lowering：`cc.allgather` 可用 `hw.noc.allgather` / multicast / ring / notify fallback；local broadcast 在每核完成。
+
+对应 IR 规则：owner-changing transform、`cc.allgather` 一等 movement、普通 load/store 不能替代跨核数据分发。
+
+### Case 2.8：tensor broadcast 与 NoC broadcast 不是同一个 op
+
+L0 数学规格 / 目标语义：`bias[N]` 扩展到本地 `x[M_local,N]`，或 root core 将 payload 发给一组 cores。
+
+L1 算子算法语义：前者是 tensor shape 语义；后者是跨核 movement 语义。
+
+L2 ddf IR：
+
+```mlir
+%bias_local = ddf.local_broadcast %bias_repl
+              { from_shape = [N], to_shape = [M_local, N] }
+
+%payload_repl = ddf.cc.broadcast %payload
+                { root = %core0, group = %row_group }
+```
+
+verifier 命中规则：`ddf.local_broadcast` 必须 owner-preserving；`ddf.cc.broadcast` 必须检查 group、receive layout、slot / buffer 和硬件 collective compatibility。
+
+L3 hardware lowering：local tensor broadcast 是 tile compute；NoC broadcast 可 lowering 到 `hw.noc.broadcast` / multicast / notify fallback。
+
+对应 IR 规则：shape semantics 与 communication semantics 分离、NoC broadcast / multicast 是硬件一等能力。
+
+### Case 2.9：`cc.reduce @sum` 与 `cc.reduce @attn_online_state`
+
+L0 数学规格 / 目标语义：二者都在消解 partial，但 `sum` 是硬件常见原生归约，`@attn_online_state` 是 L1 定义的多字段 state merge。
+
+L1 算子算法语义：
+
+```text
+@sum:
+  merge(a,b) = a + b
+  finalize = identity
+
+@attn_online_state:
+  fields = (m,l,acc)
+  merge = max 对齐后 rescale l/acc 并合并
+  finalize = acc / l
+```
+
+L2 ddf IR：
+
+```mlir
+%y = ddf.cc.reduce %yp, @sum, out=repl
+
+%merged = ddf.cc.reduce %state_partial
+          { state = @attn_online_state,
+            topology = tree_or_ring,
+            semantic_tier = pairwise_tree }
+```
+
+verifier 命中规则：`state=@attn_online_state` 必须引用 L1 已定义 state；semantic tier 必须与 reduce topology 和到达顺序匹配。
+
+L3 hardware lowering：
+
+| L2 op | L3 lowering |
 |---|---|
-| 放不下什么 | 输入 Q/K/V 或 KV cache |
-| 切哪根轴 | seqlen / S 轴 |
-| placement | `shard<S>` |
-| 是否产生 partial | decode KV shard 产生 per-core state，需 merge；prefill ring 每核输出不同段，通常不做全局 merge |
-| `reduction_state` | `online_softmax` 满配态 |
-| movement | decode 用 merge tree / `cc.reduce`；prefill 用 `ddf.ring` |
+| `cc.reduce @sum` | `hw.noc.reduce(op=sum)` / fixed tree / notify fallback |
+| `cc.reduce @attn_online_state` | programmable merge node / runtime hook / `write_notify + local merge` |
 
-### 5.2 decode merge tree 与 prefill ring
+对应 IR 规则：`reduction_state` 属于 L1；L2 只实例化 merge；`cc.reduce @attn_online_state` 不默认 lowering 到 `hw.noc.reduce(op=sum)`。
 
-两种 topology：
+### Case 2.10：`on_arrive` / notify 最小模式
 
-- **decode merge tree**：query 复制，KV cache `shard<S>`。每核对本地 KV 段运行 Flash，得到局部 `(m,l,acc)` state，再用 `cc.reduce @online_softmax` 合并。
-- **prefill ring**：Q 和 KV 都 `shard<S>`。KV 段沿 ring 流动，每轮到达后对本核 Q 段做 `online_softmax.update`，最终每核得到自己的输出段。
+L0 数学规格 / 目标语义：多个 producer 的片段到达后，receiver 按 source-tagged stream 做本地 fold。
 
-Ring 是 movement 拓扑，不是 `reduction_state` 本身。`reduction_state` 只定义 state 怎么 update / merge / finalize。
+L1 算子算法语义：consumer 声明可流式 fold，并给出被调用的 `reduction_state` 或 local combine contract。
 
-### 5.3 ddf IR 摘要
-
-prefill ring 的核心形态：
+L2 ddf IR：
 
 ```mlir
-%st0 = ddf.reduce.init @online_softmax
-%st = ddf.ring axis=core, rounds=%P, slots=2,
-               carry=%st0, init_payload=%kv_local {
-^round(%r, %kv_cur, %s):
+ddf.move.write_notify %src -> core(%dst).slot[%slot],
+    incr core(%dst).counter[%ctr],
+    tag=(%src_id, %segment_id, %epoch)
+
+ddf.on_arrive %stream as (%src, %segment, %payload) {
+  %state1 = ddf.reduce.merge @attn_online_state %state, %payload
+}
+
+ddf.wait %ctr, %expected
+```
+
+verifier 命中规则：slot 生命周期、counter producer 数量、source tag、epoch 和 consumer drain order 必须配平。
+
+L3 hardware lowering：远端 L1 write + notify、event wait、local merge kernel；`wait` 只等指定 counter，不是全局 barrier。
+
+对应 IR 规则：event-driven pipeline、source tag 与 counter 不合并、fallback `write_notify` 是合法 lowering。
+
+## 3. 综合算子示例
+
+### Case 3.1：FFN 权重过大
+
+L0 数学规格 / 目标语义：FFN / MoE expert projection 的目标是若干 matmul、activation 和 down projection 组合。
+
+L1 算子算法语义：decode 纯权重路径中，单 token 激活小，主要容量压力来自权重。L1 需要展开的是 FFN 的逻辑数据流和 placement intent，而不是通信脚本：
+
+```text
+u = x @ W_up
+g = x @ W_gate
+h = swiglu(u, g)
+y = h @ W_down
+```
+
+本 Case 采用如下 L1 intent：
+
+- `x` 是单 token / 小 batch 激活，保持 `repl@l1`，作为多个本地 matmul 的输入。
+- `W_up` / `W_gate` 沿 intermediate 输出轴切分，产生 `u_shard`、`g_shard` 和 `h_shard`。这一步是 split-n，输出是最终 shard，不是 partial。
+- `swiglu` 是 owner-preserving local map，消费同 owner 的 `u_shard` / `g_shard`，产生同 placement 的 `h_shard`。
+- `W_down` 选择沿 intermediate 收缩轴切分，让每核消费本地 `h_shard` 和本地 `W_down` tile，输出 `partial<inter,sum>`。
+- `sum` 是 L1 声明的退化 `reduction_state`：`merge(a,b)=a+b`，`finalize=identity`。
+
+L1 到此只说明 tensor 逻辑、placement intent、local map 和 `partial` / `sum` 合同；它不手写 `cc.reduce`、NoC group、slot、counter 或 prefetch。若选择另一种 down projection placement，例如沿 hidden 输出轴 split-n，则 L1 会暴露 consumer 对完整 intermediate 的需求，L2 再决定是否派生 `cc.allgather` 或改写为 shard-aware consumer。
+
+输入 dtensor / placement：
+
+```text
+x       : [1, hidden], repl@l1
+w_up    : [hidden, inter], shard<n>@local_dram
+w_down  : [inter, hidden], shard<k>@local_dram
+partial : [1, hidden], partial<k,sum>@l1
+```
+
+L2 ddf IR：
+
+```mlir
+%h_shard = ddf.stream axis=inter {
+^tile(%i):
+  %wu, %wg = ddf.move.dram_to_l1 %w_up[%i], %w_gate[%i]
+  %u = ddf.k.matmul %x, %wu
+  %g = ddf.k.matmul %x, %wg
+  %h = ddf.k.swiglu %u, %g
+  ddf.yield %h
+}
+
+%partial = ddf.k.matmul %h_shard, %w_down_k
+           : shard<inter>@l1, shard<inter>@l1 -> partial<inter,sum>@l1
+
+%out = ddf.cc.reduce %partial, @sum, out=repl
+```
+
+verifier 命中规则：split-n shard 不是 partial；split-k partial 必须 reduce；中间激活和 partial state 驻留 L1。
+
+L3 hardware lowering：权重经 local DRAM prefetch / DMA 进入 L1；GEMM / SwiGLU 是本地 tile compute；末端 `cc.reduce @sum` 可用硬化 reduce 或 fallback tree。
+
+对应 IR 规则：权重 shard、placement propagation、`partial<k,sum>`、`cc.reduce @sum`、S0/S1/S2 overlap。
+
+### Case 3.2：FlashAttention 中间分数过大
+
+本 Case 使用 FlashAttention 作为算法场景名；可执行 IR 中没有 opaque `attention` 或 `softmax` primitive。
+
+L0 数学规格 / 目标语义：
+
+```text
+O = softmax(QK^T)V
+```
+
+该公式只说明 reference semantics，不是 L1 primitive，也不是 L2 op。
+
+L1 算子算法语义：L1 不把 FlashAttention 表达为 opaque `attention` op，而是把它拆成 stream axis、local tile map 和显式 `reduction_state` 合同：
+
+- 归约 / streaming 轴是 KV / `Sk`，完整 `QK^T` 不 materialize。
+- `Q` 在本核可见；`K_tile` / `V_tile` 沿 `Sk` 逐块进入 update。
+- 每个 query row 携带一个恒定大小 state `(m,l,acc)`。
+- `update` 只描述本地数学：计算当前 score tile，做 running-max 对齐，更新 `l` 和 `acc`。
+- `merge` 只描述两个已成形 state 的数学合并；是否跨核、按树还是按 ring 合并，是 L2 的实例化问题。
+- `finalize` 只在完整 `Sk` 语义完成后执行 `acc / l`。
+
+显式定义 `@attn_online_state`：
+
+```text
+ddf.reduction_state @attn_online_state {
+  fields = (m, l, acc)
+
+  init:
+    m = -inf
+    l = 0
+    acc = 0
+
+  update(state, Q, K_tile, V_tile):
+    score = Q · K_tile^T
+    m_new = max(m, rowmax(score))
+    old_scale = exp(m - m_new)
+    p = exp(score - m_new)
+    l_new = l * old_scale + rowsum(p)
+    acc_new = acc * old_scale + p @ V_tile
+    return (m_new, l_new, acc_new)
+
+  merge(state_a, state_b):
+    m = max(m_a, m_b)
+    l = l_a * exp(m_a - m) + l_b * exp(m_b - m)
+    acc = acc_a * exp(m_a - m) + acc_b * exp(m_b - m)
+    return (m, l, acc)
+
+  finalize(state):
+    return acc / l
+
+  semantic_tier = pairwise_tree
+}
+```
+
+输入 dtensor / placement：
+
+```text
+Q: [B, H, Sq, D], repl@l1
+K: [B, H, Sk, D], stream<Sk>@local_dram 或 shard<Sk>@local_dram
+V: [B, H, Sk, Dv], stream<Sk>@local_dram 或 shard<Sk>@local_dram
+```
+
+L2 ddf IR，单核容量 streaming：
+
+```mlir
+%state0 = ddf.reduce.init @attn_online_state
+
+%state1 = ddf.stream axis=Sk, carry=%state0 {
+^tile(%j, %state):
+  %K_tile, %V_tile = ddf.move.dram_to_l1 %K[%j], %V[%j]
+  %state_next = ddf.reduce.update @attn_online_state
+                  %state, %Q, %K_tile, %V_tile
+  ddf.yield %state_next
+}
+
+%O = ddf.reduce.finalize @attn_online_state %state1
+```
+
+L2 ddf IR，KV cross-core shard：
+
+```mlir
+%state_partial = ddf.stream axis=Sk_local, carry=%state0 {
+^tile(%j, %state):
+  ...
+  %next = ddf.reduce.update @attn_online_state
+          %state, %Q, %K_tile, %V_tile
+  ddf.yield %next
+}
+
+%state_merged = ddf.cc.reduce %state_partial
+                { state = @attn_online_state,
+                  topology = tree_or_ring,
+                  semantic_tier = pairwise_tree }
+
+%O = ddf.reduce.finalize @attn_online_state %state_merged
+```
+
+verifier 命中规则：
+
+- 不允许 materialize 完整 `QK^T`。
+- `@attn_online_state` 必须是 L1 已定义合同，state 大小恒定。
+- `ddf.reduce.update` / `ddf.cc.reduce` 只能实例化该 state。
+- `cc.reduce {state=@attn_online_state}` 不默认 lowering 到 `hw.noc.reduce(op=sum)`。
+
+L3 hardware lowering：本核部分是 tile matmul、rowmax / exp / rowsum、acc rescale、local DRAM prefetch；跨核 state merge 需要 programmable merge node、runtime hook，或 `write_notify + local merge` fallback。
+
+对应 IR 规则：L0/L1/L2/L3 分层、`reduction_state` L1 合同、capacity streaming、cross-core merge、user-defined merge lowering 边界。
+
+### Case 3.3：KV shard / Ring movement
+
+L0 数学规格 / 目标语义：每个 query 看到完整 KV 逻辑序列，输出等价于 L0 reference semantics。
+
+L1 算子算法语义：KV shard / ring 的 L1 展开要把“谁拥有哪段逻辑序列”和“输出由谁负责”说清楚，但仍不指定 NoC 拓扑。
+
+decode 形态：
+
+- `Q` 是当前 token query，通常以 `repl@l1` 被每个 KV shard owner 使用。
+- `K/V cache` 沿 seqlen / `S` 切分，每个 core 只拥有一段 `S_local`。
+- 每个 core 对自己的 `S_local` 执行 `@attn_online_state.update`，得到一个覆盖本地 KV 段的 state。
+- 这些 per-core state 是同一个逻辑 softmax 归约轴上的 partial state，必须按 `@attn_online_state.merge` 合并后才能 `finalize`。
+- L1 声明 merge 的 semantic tier，例如 `pairwise_tree`；具体 tree、ring 或 fallback notify tree 属于 L2/L3。
+
+prefill / ring 形态：
+
+- `Q` 和 `K/V` 都可沿 seqlen shard；每个 core 负责自己 `Q_local` 对应的输出 rows。
+- 对某个 `Q_local` 来说，语义上仍要 fold 全部 KV 段；L1 只表达“对所有 KV segments 做同一个 `@attn_online_state.update` fold”。
+- KV 段以什么顺序、经哪条邻接关系到达，是 L2 `ddf.ring` / event pipeline 的事。
+- ring 是 movement topology，不是新的 `reduction_state`；每轮到达的 payload 只触发本核 state update。
+
+输入 dtensor / placement：
+
+```text
+Q: repl 或 shard<Sq>@l1
+K/V cache: shard<S>@local_dram
+state: @attn_online_state@l1
+```
+
+L2 ddf IR，decode merge tree：
+
+```mlir
+%state_local = ddf.stream axis=Sk_local, carry=%state0 {
+^tile(%j, %state):
+  ...
+  %next = ddf.reduce.update @attn_online_state
+          %state, %Q, %K_tile, %V_tile
+  ddf.yield %next
+}
+
+%state_global = ddf.cc.reduce %state_local
+                { state = @attn_online_state,
+                  topology = tree,
+                  semantic_tier = pairwise_tree }
+
+%O = ddf.reduce.finalize @attn_online_state %state_global
+```
+
+L2 ddf IR，prefill ring：
+
+```mlir
+%state = ddf.ring axis=core, rounds=%P, slots=2,
+                  carry=%state0, init_payload=%kv_local {
+^round(%r, %kv_cur, %state_in):
   ddf.move.write_notify %kv_cur -> next_neighbor,
-      %slot[(%r+1) mod 2], incr %nbr_ctr
-  %s1 = ddf.reduce.update @online_softmax, %s, (%Q_local, %kv_cur), %scale
+      %slot[(%r + 1) mod 2], incr %nbr_ctr,
+      tag=(%src_id, %r, %epoch)
+
+  %state_next = ddf.reduce.update @attn_online_state
+                %state_in, %Q_local, %kv_cur.K, %kv_cur.V
+
   ddf.wait %my_ctr, 1
-  %kv_next = ddf.slot_read %slot[(%r+1) mod 2]
-  ddf.yield (%kv_next, %s1)
+  %kv_next = ddf.slot_read %slot[(%r + 1) mod 2]
+  ddf.yield (%kv_next, %state_next)
 }
-%O = ddf.reduce.finalize @online_softmax, %st
 ```
 
-decode merge tree 则是：
+verifier 命中规则：`ddf.ring` 按轮展开检查有限轮、`slots >= 2`、slot / counter / epoch 配平；decode state merge 的 semantic tier 与 topology 匹配。
 
-```mlir
-%st_local = ddf.stream axis=Skv_local { ... reduce.update @online_softmax ... }
-%st_global = ddf.cc.reduce %st_local, @online_softmax, out=repl
-%O = ddf.reduce.finalize @online_softmax, %st_global
-```
+L3 hardware lowering：decode tree 可使用 programmable merge / runtime hook / notify tree；ring 用 NoC movement 或 `write_notify` 传递 payload，local update 仍是本核 tile compute。
 
-### 5.4 第三层 lowering
+对应 IR 规则：movement topology 与 `reduction_state` 分离、ring 不是 state、本地 update 与跨核 merge 分层、event pipeline。
 
-| 第三层角色 | Flash stream | Ring |
-|---|---|---|
-| per-core 在线核 | online-softmax tile kernel | 同一份 kernel |
-| 外层循环 | KV tile stream | ring rounds |
-| 双缓冲源 | local DRAM -> L1 K/V tile | ring slot，写槽和算槽分离 |
-| 数据移动 | S0 | S2 `write_notify` / NoC ring / runtime hook |
+## 4. DeepSeek 轻量组合映射
 
-### 5.5 verifier 与 cost model
+### Case 4：DeepSeek decode 一层轻量组合映射
 
-Verifier 检查：
+本节只做组合映射，说明模型模块如何落入前面 case；它不是第四类机制，也不新增独立 IR 规则。
 
-- `ddf.ring` 不能按折叠图直接判死锁，需按轮展开；
-- `rounds` 有限；
-- `slots >= 2`；
-- slot / counter / epoch 配平；
-- source tag 足够支持 consumer。
-
-Cost model 关注：
-
-- decode 用树还是硬化 reduce；
-- prefill ring 是否比 all-to-all / broadcast 更贴合 mesh；
-- payload 粒度是否足够大，值得 peer-segment 流式；
-- S2 是否能被 per-round compute 掩盖。
-
-### 5.6 证明的语言要求
-
-Ring / KV shard 证明了 movement 必须是一等语义，且 `on_arrive` / notify / slot / epoch 是跨核流水的一部分，不是低层实现细节。
-
-## 6. Shape/Layout Transform 示例：transpose 与 broadcast
-
-### 6.1 transpose：owner-preserving
-
-```text
-X: [M, N], placement = shard(axis=0)
-Y = transpose(X): [N, M], placement = shard(axis=1)
-```
-
-输入按 M 轴切分。transpose 后，原 M 轴变成输出的 axis=1。如果输出 placement 也随轴变换为 `shard(axis=1)`，则每个元素的 owner core 不变。该操作可 lowering 为 `ddf.local_transpose` + placement metadata update，不需要跨核 movement。
-
-### 6.2 transpose：owner-changing
-
-```text
-X: [M, N], placement = shard(axis=0)
-Y = transpose(X): [N, M], placement = shard(axis=0)
-```
-
-输入按 M 切分，输出要求按 N 切分，元素 owner 发生变化。该操作不能作为普通 transpose lowering，必须显式表达为 `ddf.local_transpose` + `ddf.redistribute` / `cc.alltoall` / `cc.permute`。
-
-### 6.3 tensor broadcast：owner-preserving
-
-```text
-x: [M, 1], placement = shard(axis=0)
-y = broadcast(x): [M, N], placement = shard(axis=0)
-```
-
-每个 core 持有一段 M，对应输出也仍按 M 切分。每个 core 已经拥有生成本地输出 shard 所需的 `x`，因此可以 lowering 为 `ddf.local_broadcast`。
-
-### 6.4 tensor broadcast：owner-changing
-
-```text
-x: [M, 1], placement = shard(axis=0)
-y = broadcast(x): [M, N], placement = replica
-```
-
-输出要求每个 core 拥有完整 `[M,N]`，但每个 core 原来只拥有一段 M。该操作需要 `cc.allgather` / `cc.broadcast` / `cc.multicast` 后再 `ddf.local_broadcast`，不能作为普通 tensor broadcast。
-
-### 6.5 bias broadcast
-
-合法 local broadcast：
-
-```text
-x: [M, N], placement = shard(axis=0)
-bias: [N], placement = replica
-y = x + bias
-```
-
-`bias` 是 replica，每个 core 都拥有完整 bias。bias broadcast 到 `[M_local,N]` 是 `ddf.local_broadcast`，不需要通信。
-
-需要 movement 或 shard-aware 改写：
-
-```text
-x: [M, N], placement = shard(axis=0 over M)
-bias: [N], placement = shard(axis=0 over N)
-y = x + bias
-```
-
-每个 core 的 `x` shard 需要完整 N 维 bias，但 bias 被按 N 切分。此时需要 `cc.allgather(bias)` + `ddf.local_broadcast`，或将 add 改写为与 bias shard 兼容的 shard-aware consumer。
-
-## 7. DeepSeek decode 一层映射
-
-### 7.1 Scope
-
-本节只做映射表，说明 DeepSeek V4 decode 一层的算子如何落入三类场景或“不切”。它不是第二篇主文档，也不展开完整三层 capstone。
-
-### 7.2 Tensor / Weight Residency Assumption
+L1 residency / placement 假设：
 
 | 类别 | 默认 residency / placement |
 |---|---|
-| 权重大张量 | `shard@local_dram`，weight-stationary |
+| 大权重 | `shard@local_dram`，weight-stationary |
 | KV cache / compressed KV | 沿 S 或压缩块 `shard<S>@local_dram` |
 | 单 token 激活 / residual / HC 流 | `repl@l1` |
-| 小权重 / norm / RoPE / gate | 可 `repl`，用空闲 S1 换掉 S2 |
+| 小权重 / norm / RoPE / gate | 可 `repl`，优先本地计算 |
 
-### 7.3 Which Scenario Each Operator Belongs To
+轻量组合映射：
 
-| 算子 / 模块 | 放不下什么 | 归属场景 | 典型切法 | `reduction_state` | collective |
-|---|---|---|---|---|---|
-| `wq_a` q 低秩下投影 | 权重 | 场景一 | split-k | `sum` | 小 all-reduce，可藏 S0 |
-| `wq_b` q 上投影 | 权重 | 场景一 | split-n | 无 | q allgather，KB 级 |
-| `wkv` 当前 token KV 投影 | 小权重 | 不切 / 场景一变体 | repl 或 split-k | `sum` 若 split-k | replica 免通信或 tiny reduce |
-| RoPE | 小激活 | 不切 | repl | 无 | 无 |
-| indexer 压缩+打分 | 中间分数 | 场景二 | 压缩块轴 streaming | `online_softmax` / LSE | indexer reduce |
-| 稀疏注意力 over top-1152 | 中间分数 / KV cache | 场景二 + 场景三 | Sk streaming / S shard | `online_softmax` | 段合并 reduce |
-| `wo_a` / `wo_b` 输出投影 | 权重 | 场景一 | split-k | `sum` | all-reduce |
-| MoE gate | 小权重 | 不切 / repl router | repl | 无 | 无 |
-| MoE expert FFN | 权重 | 场景一 | up/gate split-n，down split-k | `sum` | expert partial 合并一次 reduce |
-| RMSNorm / residual / HC | 小激活 | 不切 | repl | 局部 sum 或 map | 无 |
+| 算子 / 模块 | 落入 case | 典型 L1/L2 表达 | 关键 movement / reduction |
+|---|---|---|---|
+| `wq_a` q 低秩下投影 | Case 2.1 / 3.1 | split-k matmul，`partial<k,sum>` | `cc.reduce @sum` |
+| `wq_b` q 上投影 | Case 2.2 / 3.1 | split-n matmul，输出 shard | 必要时 `cc.allgather` |
+| `wkv` 当前 token KV 投影 | Case 2.1 或本地变体 | repl 或 split-k | replica 免通信或 tiny reduce |
+| RoPE | 本地 map | local compute | 无 |
+| indexer 压缩+打分 | Case 3.2 变体 | stream + L1-defined state | 必要时 state reduce |
+| 稀疏注意力 over top blocks | Case 3.2 / 3.3 | `@attn_online_state` + KV shard | `cc.reduce {state=@attn_online_state}` 或 ring |
+| `wo_a` / `wo_b` 输出投影 | Case 2.1 / 3.1 | split-k down projection | `cc.reduce @sum` |
+| MoE gate | 本地 map | repl router | 无或 tiny movement |
+| MoE expert FFN | Case 3.1 | up/gate split-n，down split-k | expert partial 合并一次 reduce |
+| RMSNorm / residual / HC | 本地 map / small reduce | repl@l1 | 无或本地 sum |
 
-### 7.4 Collective Count
+对应 IR 规则：DeepSeek decode 一层由基础 movement、`partial` 解析、`@attn_online_state` streaming / merge、owner-preserving local transform 和 event pipeline 组合而成；top-k block selection 与 MoE routing 是数据依赖 dispatch，本文仍列为正交开放问题，不把它们当作新的容量场景。
 
-按现有材料，decode 一层关键结构性 collective：
+## 5. 覆盖表
 
-- ratio=128 层：三处，注意力段合并、`wo_b` 输出、MoE down / expert 合并。
-- ratio=4 层：四处，在 ratio=128 的基础上增加 indexer reduce。
+| IR 规则 | 基础 case | 综合 case | DeepSeek 映射 |
+|---|---|---|---|
+| `shard` 与 `partial` 区分 | 2.1, 2.2, 2.3 | 3.1 | `wq_a` / `wq_b` / `wo` |
+| `partial` 必须 reduce | 2.1, 2.3 | 3.1 | 输出投影、expert down |
+| `cc.allgather` 是 movement | 2.2, 2.3, 2.7 | 3.1 | split-n consumer demand |
+| owner-preserving shape/layout | 2.4, 2.6, 2.8 | 本地 map / norm | RoPE / local transform |
+| owner-changing 必须 movement | 2.5, 2.7 | 3.1 consumer demand | shard 到 repl 的派生 movement |
+| tensor broadcast 与 NoC broadcast 区分 | 2.6, 2.8 | bias / residual local map | 小权重 / bias local use |
+| `reduction_state` 属于 L1 | 2.9 | 3.2, 3.3 | sparse attention / indexer |
+| `@attn_online_state` 非 L2 builtin | 2.9 | 3.2, 3.3 | sparse attention |
+| programmable merge / runtime hook / notify fallback | 2.9, 2.10 | 3.2, 3.3 | KV shard state merge |
+| event-driven pipeline | 2.10 | 3.3 | ring / fallback movement |
+| 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.3 | 结构性 collective |
 
-这些 collective 都由 placement 和 partial 推导，不是用户手写。解析为 `repl` 后，HC residual 流可以保持 `repl@l1`，层间不再额外 gather。
-
-### 7.5 Open Issues
-
-DeepSeek 中 top-k block selection、MoE expert routing 属于数据依赖 dispatch。它们决定地址集合，不是 online reduction monoid 本身；本文把它们列为正交扩展，不把它们算作第四类“L1 放不下什么”的容量场景。
-
-## 8. 三个场景覆盖了哪些语言要求
-
-| 语言要求 | FFN | FlashAttention | Ring / KV shard | DeepSeek 映射 |
-|---|---|---|---|---|
-| placement | split-k / split-n | Q repl, K/V stream | `shard<S>` | 全层 placement 推导 collective |
-| partial | split-k 输出 | 单核无 partial | decode KV shard 产生 per-core state | 注意力段合并、输出投影、MoE down |
-| `reduction_state` | `sum` | `online_softmax` | `online_softmax` | 两者都出现 |
-| movement | `cc.reduce` / `cc.allgather` | `ddf.stream` | `cc.reduce` / `ddf.ring` | 所有关键 collective derived |
-| event pipeline | reduce tree / gather async | prefetch completion | `write_notify` / `on_arrive` / slot | 跨算子保持 repl residual |
-| hardware collective | reduce / allgather | 主要 DMA + tile kernel | reduce / ring / fallback | NoC collective 由 ddf lowering |
-
-三场景覆盖的是三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放到开放问题中处理。
+这些示例覆盖三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放在开放问题中处理。

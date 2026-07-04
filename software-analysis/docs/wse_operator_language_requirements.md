@@ -148,9 +148,9 @@ finalize(state) -> result
 
 - `update` 处理容量 streaming：轴太长、装不下 L1 时，按 tile 增量推进 state。
 - `merge` 处理分布 reduction：归约轴 shard 到多核后，合并各核已成形 state。
-- `finalize` 与 `merge` 正交：例如 online softmax 的 `acc / l` 必须在全局 state 完成后做，不应塞进 `merge`。
+- `finalize` 与 `merge` 正交：例如 `@attn_online_state` 的 `acc / l` 必须在全局 state 完成后做，不应塞进 `merge`。
 - `sum` 是退化态：`merge` 是加法，`finalize` 可为空。
-- `online_softmax` 是满配态：state 包含 running max、sum 和 accumulator，`merge` 需要 rescale。
+- `@attn_online_state` 是 attention 场景的满配态：state 包含 running max、sum 和 accumulator，`merge` 需要 rescale。
 
 结合律 / 交换律不是普通注解，而是通信重排、树形拓扑和乱序到达是否合法的依据。第四章单独展开这个问题。
 
@@ -455,7 +455,7 @@ shard movement 则由 consumer demand 和 cost model 推导出 `cc.allgather`、
 | 场景 | 放不下什么 | 切哪根轴 | 核心机制 | 证明的语言要求 |
 |---|---|---|---|---|
 | FFN | 权重 | k / n | placement + `sum` reduction + allgather / reduce | placement 会推出 collective |
-| FlashAttention | 中间值 `QK^T` | softmax reduction axis | `online_softmax` state + streaming | `reduction_state` 让 full-axis op 在线化 |
+| FlashAttention | 中间值 `QK^T` | softmax reduction axis | `@attn_online_state` + streaming | `reduction_state` 让 full-axis op 在线化 |
 | Ring / KV shard | 输入 / KV cache | seqlen | movement + online state merge | movement 与 `on_arrive` 是一等语义 |
 
 ### 6.1 FFN：权重过大
@@ -474,7 +474,7 @@ decode 下激活小，权重是主要容量压力。FFN 的关键分叉是权重
 
 ### 6.2 FlashAttention：中间值过大
 
-FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解决方式不是新增一个黑盒 attention op，而是沿 softmax 归约轴 streaming，并用 `online_softmax` state 维护 running max、sum 和 accumulator。
+FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解决方式不是新增一个黑盒 attention op，而是沿 softmax 归约轴 streaming，并用 L1 显式定义的 `@attn_online_state` 维护 running max、sum 和 accumulator。
 
 这个场景证明：`reduction_state` 让 full-axis op 在线化。`update` 处理每个 KV tile，`finalize` 做 `acc / l`；如果只是单核容量 streaming，可以没有跨核 `cc.*`。跨核 KV shard 的合并则属于第三个场景的分布 reduction。
 
@@ -484,7 +484,7 @@ FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解�
 
 常见 topology 有两类：
 
-- decode：query 复制，KV shard，各核形成局部 `(m,l,acc)` state 后走 `cc.reduce @online_softmax` merge 树。
+- decode：query 复制，KV shard，各核形成局部 `(m,l,acc)` state 后走 `cc.reduce {state=@attn_online_state}` merge 树。
 - prefill：Q 和 KV 都沿 seqlen shard，KV 段沿 ring 流动，每轮到达后对本核 Q 段做 online update。
 
 这个场景证明：movement 不是 `reduction_state` 本身。ring 是供数拓扑，reduce tree 是合 state 拓扑；是否允许乱序 merge 取决于 `reduction_state` 的语义档位，跨核流水依赖 `on_arrive`、notify、slot 和 epoch。
