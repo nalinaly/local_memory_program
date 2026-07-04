@@ -173,14 +173,23 @@ DDF IR：
      { perm = [1, 0] }
 
 %y = ddf.redistribute %t
-     { from = shard(axis=1), to = shard(axis=0) }
+     { from = shard(axis=1), to = shard(axis=0),
+       movement_plan = {
+         logical_transform = transpose,
+         required_collective_class = alltoall_or_permute,
+         regular_region = full,
+         tail_region = none,
+         fallback_policy = pack_unpack
+       } }
 ```
 
-verifier 命中规则：owner-changing transform 必须显式包含 `ddf.redistribute`、`cc.alltoall`、`cc.permute` 或等价 movement。
+DDF 先做本地 transform，再用 `MovementPlan` 描述 shard(axis=1) -> shard(axis=0) 的跨核数据移动。若 per-src / per-dst tiles 规则，可选择 `cc.alltoall` / `cc.permute`；若不规则，则必须选择 pack/unpack、regular body + tail split 或 `write_notify` fallback。
+
+verifier 命中规则：owner-changing transform 必须显式包含 `ddf.redistribute`、`cc.alltoall`、`cc.permute` 或等价 movement，并能形成合法 `MovementPlan`。
 
 HW lowering：优先使用可匹配地址规律的 NoC / collective path；不满足时用 `write_notify` + slot / counter fallback。
 
-对应 IR 规则：owner-changing transform、redistribution 显式化、NoC movement 不能隐式依赖 GM / global memory。
+对应 IR 规则：owner-changing transform、`MovementPlan`、redistribution 显式化、NoC movement 不能隐式依赖 GM / global memory。
 
 ### Case 2.6：owner-preserving tensor broadcast
 
@@ -324,7 +333,7 @@ HW lowering：远端 L1 write + notify、event wait、local merge kernel；`wait
 
 对应 IR 规则：event-driven pipeline、source tag 与 counter 不合并、fallback `write_notify` 是合法 lowering。
 
-### Case 2.11：规则 allgather 可 lowering 到硬化 collective
+### Case 2.11：collective lowerability 三种路径
 
 Spec 数学规格 / 目标语义：consumer 需要完整 `X[M,N]`，而 Alg placement intent 是沿 `M` 轴 shard。
 
@@ -335,6 +344,8 @@ Alg 算子算法语义：`X` 的逻辑值不变，只是 consumer 需要 `repl` 
 ```text
 X: [M, N], placement intent = shard(axis=0)
 ```
+
+#### 2.11.a 规则 allgather -> `hw.noc.allgather`
 
 DDF IR：
 
@@ -356,18 +367,17 @@ DDF IR：
 
 verifier 命中规则：
 
-- `CollectiveDescriptor` 完整。
+- `CollectiveDescriptor` 语义必需字段完整。
+- HW 可映射性字段已经 resolve。
 - group、src/dst slice pattern、payload、alignment 和 dst layout 满足 `hw.noc.allgather` 的 regular address requirement。
 
 HW lowering：`cc.allgather -> hw.noc.allgather`；若 cost model 判断 payload 太小，也可以在 `prefer_hw_collective` 下选择 fallback。
 
 对应 IR 规则：`CollectiveDescriptor`、descriptor completeness、regular address requirement、legality vs profitability、HW collective lowerability。
 
-### Case 2.12：不规则 shard 需要 pack/unpack 或 fallback
+#### 2.11.b 不规则 shard -> pack/unpack 或 fallback
 
-Spec 数学规格 / 目标语义：consumer 同样需要完整 `X[M,N]`。
-
-Alg 算子算法语义：Alg 层仍只表达 `X` 是沿 `M` 轴 shard；不规则来自 DDF 细化后的 owner mapping 或 tail shape。
+不规则来自 DDF 细化后的 owner mapping 或 tail shape：
 
 DDF 层发现：
 
@@ -409,59 +419,9 @@ HW lowering：regular packed buffer 可走 `hw.noc.allgather`；不规则 tail �
 
 对应 IR 规则：`fallback_policy`、pack/unpack、regular body + irregular tail、`require_hw_collective` 与 `prefer_hw_collective` 区分。
 
-### Case 2.13：owner-changing transpose 的 `MovementPlan`
+#### 2.11.c regular body + irregular tail split
 
-Spec 数学规格 / 目标语义：`Y[j,i] = X[i,j]`。
-
-Alg 算子算法语义：`Y = transpose(X)`，其中输入和输出 placement 都沿 axis=0 shard，因此元素 owner 会改变。
-
-输入 dtensor / placement：
-
-```text
-X: [M, N], placement = shard(axis=0)
-Y: [N, M], placement = shard(axis=0)
-```
-
-DDF 层先做本地 transform，再生成 `MovementPlan`：
-
-```text
-1. ddf.local_transpose: [M_local,N] -> [N,M_local]
-2. current placement becomes shard(axis=1)
-3. MovementPlan redistributes shard(axis=1) -> shard(axis=0)
-4. 检查 per_src_core_tiles / per_dst_core_tiles 是否规则
-5. 若规则，选择 cc.alltoall / cc.permute
-6. 若不规则，选择 pack/unpack、regular body + tail split 或 write_notify fallback
-```
-
-DDF IR 摘要：
-
-```mlir
-%t = ddf.local_transpose %x { perm = [1, 0] }
-
-%y = ddf.redistribute %t {
-  movement_plan = {
-    logical_transform = transpose,
-    src_placement = shard(axis=1, scheme=block),
-    dst_placement = shard(axis=0, scheme=block),
-    required_collective_class = alltoall_or_permute,
-    regular_region = full,
-    tail_region = none,
-    fallback_policy = pack_unpack
-  }
-}
-```
-
-verifier 命中规则：owner-changing transform 必须产生 `MovementPlan`；如果 plan 无法证明合法 movement 或 fallback，则 verifier 拒绝。
-
-HW lowering：规则 plan 可 lowering 到 `hw.noc.alltoall` / permute 类 runtime hook；不规则 plan 走 pack/unpack 或 `write_notify`。
-
-对应 IR 规则：owner-changing transform、`MovementPlan`、collective lowerability、alltoall / permute lowering、fallback 显式化。
-
-### Case 2.14：regular body + irregular tail split
-
-Spec 数学规格 / 目标语义：consumer 需要 allgather 一个沿 `M` 轴 shard 的 tensor。
-
-Alg 算子算法语义：`M` 的具体数值和是否整除不改变数学语义。
+`M` 的具体数值和是否整除不改变 Alg 数学语义，但会影响 DDF lowerability：
 
 DDF 层发现：
 
@@ -506,7 +466,7 @@ DDF IR 摘要：
 %y = ddf.concat %body, %tail
 ```
 
-verifier 命中规则：尾部不规则不应让整个 collective 失去硬化机会；regular body 与 irregular tail 必须分别有完整 descriptor / fallback plan。
+verifier 命中规则：尾部不规则不应让整个 collective 失去硬化机会；regular body 与 irregular tail 必须分别有可验证的 descriptor / fallback plan。
 
 HW lowering：regular body 走 `hw.noc.allgather`；irregular tail 走 `write_notify` 或 scalar/tile-wise fallback。
 
@@ -792,9 +752,9 @@ L1 residency / placement 假设：
 | programmable merge / runtime hook / notify fallback | 2.9, 2.10 | 3.2, 3.3 | KV shard state merge |
 | event-driven pipeline | 2.10 | 3.3 | ring / fallback movement |
 | 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.3 | 结构性 collective |
-| `CollectiveDescriptor` / lowerability | 2.11, 2.12 | 3.1, 3.3 | split-n allgather / KV shard |
-| `MovementPlan` | 2.13 | owner-changing transform | transpose / redistribute |
-| regular body + irregular tail | 2.12, 2.14 | 3.1 consumer demand | 不整除 shard / tail fallback |
-| lowering_policy / fallback_policy | 2.11, 2.12, 2.14 | 3.3 ring fallback | allgather / ring / sparse movement |
+| `CollectiveDescriptor` / lowerability | 2.11.a, 2.11.b | 3.1, 3.3 | split-n allgather / KV shard |
+| `MovementPlan` | 2.5 | owner-changing transform | transpose / redistribute |
+| regular body + irregular tail | 2.11.b, 2.11.c | 3.1 consumer demand | 不整除 shard / tail fallback |
+| lowering_policy / fallback_policy | 2.11.a, 2.11.b, 2.11.c | 3.3 ring fallback | allgather / ring / sparse movement |
 
 这些示例覆盖三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放在开放问题中处理。

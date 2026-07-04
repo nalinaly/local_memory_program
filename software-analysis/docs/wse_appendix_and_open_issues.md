@@ -139,17 +139,15 @@ WSE 的 local DRAM 是每核私有，不能作为所有核共享的 global works
 
 ### 2.4 CUDA / Ascend C 中的全局 layout transform 与 WSE 的差异
 
-在 CUDA / Ascend C 中，transpose、tensor broadcast、reshape 这类 layout 或 shape 变换，即使涉及跨 block 或跨 AI Core 的数据重排，也通常可以借助 GM / global memory 作为中转。一个 kernel 可以写出新的 layout，后续 kernel 再读取新的 layout。
+CUDA / Ascend C 中，transpose、tensor broadcast、reshape 这类 layout 或 shape 变换通常可以借助 GM / global memory 中转：一个 kernel 写出新 layout，后续 kernel 再读取。
 
-WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此，任何会改变元素 owner core 的 layout transform 都不能被隐藏为普通 tensor op，而必须显式进入 movement IR。这个差异是 WSE 必须区分 Alg 层 tensor 语义、DDF 层 distributed movement 语义和 HW 层硬件 NoC 指令的原因之一。
+WSE 没有核间共享 local DRAM。任何会改变元素 owner core 的 layout transform 都不能隐藏为普通 tensor op，而必须显式进入 movement IR。这是 WSE 区分 Alg tensor 语义、DDF movement 描述和 HW NoC 指令的主要原因之一。
 
 ### 2.5 Collective lowerability 与地址规律
 
-在 CUDA / Ascend C 中，地址不规则通常首先是访存效率问题：kernel 可以从 GM / global memory 做 irregular read，再把规则或不规则结果写回 GM；后续 kernel 再从 GM 读取新的 layout。
+CUDA / Ascend C 中，地址不规则通常首先是访存效率问题；kernel 仍可通过 GM / global memory 做 irregular read/write。WSE 中，跨核 movement 主要依赖 NoC collective、multicast、allgather、alltoall 或 `write_notify`，因此地址不规则还可能成为 collective 可映射性问题。
 
-在 WSE 中，local DRAM 是每核私有的，不构成跨核共享 workspace。远端 core 不能直接随机读取本 core 的 local DRAM。跨核 movement 主要依赖 NoC collective、multicast、allgather、alltoall 或 `write_notify`。因此，地址不规则不仅是性能问题，还可能成为 NoC collective lowerability 问题。
-
-这也是 DDF 层必须显式携带 layout / tiling / address-pattern 描述的原因。后续需要进一步明确各类硬化 collective 对 src/dst layout、alignment、payload、core group 和 topology 的要求，并把这些要求反馈到 DDF verifier 与 cost model。
+DDF 层需要显式携带 layout / tiling / address-pattern 描述；具体 descriptor 字段、policy 和 verifier 规则留给 IR 文档。
 
 ### 2.6 Groq
 
@@ -262,4 +260,5 @@ Sampling、top-p、prefix count、capacity routing 的 `cumsum` 属于 scan / ca
 | ring verifier | 物理拓扑有环 | 按 rounds 展开，检查双缓冲、有限轮数和 slot/epoch |
 | mesh-aware tree | 小 payload reduce 是延迟约束 | 将 tree/ring/allgather 拓扑选择纳入 cost model |
 | collective lowerability | 硬化 NoC collective 受地址规律约束 | 明确最小合法 `CollectiveDescriptor`、哪些 irregular pattern 可 pack/unpack、regular body + tail split 的 cost model、以及 `require_hw_collective / prefer_hw_collective / allow_fallback` 默认策略 |
+| 硬件 collective 指令集 | 当前仍以可映射性约束建模 | 最终硬件 collective 指令集合确定后，回填 `CollectiveDescriptor` 的最小字段集和 legality 规则 |
 | prefill V4 映射 | 参考实现不等于 WSE 方案 | 明确 ring 是 WSE 自做 prefill 的方案，不把它写成 V4 reference 已有能力 |

@@ -60,13 +60,7 @@ WSE 算子语言 =
 
 ## 1. 硬件事实与编程后果
 
-### 1.1 与 GPU / NPU / Groq 的关键差异
-
-GPU H100 和传统昇腾 NPU 都有 L2 / HBM 这类核间共享 global memory。算子之间可以把 partial 或 workspace 落到 HBM，再由后续 kernel 读取并 combine。
-
-Groq 属于纯 SRAM 路线，没有 L2 / HBM。它依靠 SRAM 容量内的静态数据流和高度确定的延迟，更适合 cycle-exact 的全静态调度。
-
-WSE 的关键事实不同：
+### 1.1 WSE 的关键硬件事实
 
 - 每核有 L1，计算指令直接读写的是本核 L1。
 - 所有核的 L1 通过 NoC 可跨核访问。
@@ -77,15 +71,9 @@ WSE 的关键事实不同：
 - 数据搬运包括 local DRAM -> L1，以及本核 L1 -> 远端 L1。
 - 计算指令只能写本核 L1。
 
-### 1.2 与 CUDA / Ascend C 编程模型的关键差异
+### 1.2 与 CUDA / Ascend C 的最小对照
 
-WSE 的新诉求不能简单理解为“把 CUDA 或 Ascend C 的算子编程模型搬到新的内存层次上”。CUDA 与 Ascend C 虽然也要求显式管理片上存储、tiling、搬运与计算流水，但它们通常仍然建立在一个重要前提上：存在核间可共享的 global memory / GM 作为跨 block、跨 kernel、跨阶段的数据落点。partial result、临时 workspace、跨 block combine、split-KV attention 的中间结果，都可以先写入 global memory / GM，再由后续 kernel 或 runtime 进行归并。
-
-WSE 的关键差异在于：local DRAM 是每核私有的，不能作为核间共享 workspace；计算只能直接写本核 L1；跨核数据交换必须通过 NoC 写远端 L1、硬化 collective 或 event / notify 机制完成。因此，跨核 partial 的产生、搬运、到达、合并和消费，不能再隐藏在 global memory + 后续 kernel 的组合里，而必须进入算子语言和 IR 本身。
-
-从数据搬运视角看，CUDA 主要围绕 global memory -> shared memory / register -> compute 组织优化；Ascend C 主要围绕 GM -> L1 / UB / LocalTensor -> compute -> GM 组织 tiling 与 copy / compute pipeline。WSE 则同时面对两条路径：local DRAM -> 本核 L1，以及本核 L1 -> 远端 L1 / NoC collective。后一条路径使 movement 不再只是普通 memory copy，而是分布式数据流与跨核同步问题。
-
-与 CUDA / Ascend C 中常见的 load/store + memory hierarchy 优化不同，WSE 的 NoC 可能直接提供 broadcast、multicast、allgather、reduce 等硬化通信能力。因此，`cc.allgather` 在 DDF 层 IR 中应是语义一等公民；在 HW 层 IR 中也应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 等硬件指令，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
+WSE 的新诉求不能简单理解为“把 CUDA 或 Ascend C 的算子编程模型搬到新的内存层次上”。CUDA / Ascend C 仍有 global memory / GM 作为跨 block、跨 kernel、跨阶段的数据落点；WSE 的 local DRAM 是每核私有的，跨核数据交换必须通过远端 L1、NoC collective 或 event / notify 完成。
 
 | 维度 | CUDA / GPU | Ascend C / 传统昇腾 NPU | WSE |
 |---|---|---|---|
@@ -97,7 +85,7 @@ WSE 的关键差异在于：local DRAM 是每核私有的，不能作为核间�
 | 同步模型 | block 内同步强，block 间依赖 global memory / kernel boundary | 核内 pipeline 同步强，跨核通常依赖 GM / runtime 边界 | 需要 event-driven 跨核流水：counter、epoch、slot、`on_arrive` |
 | 编译目标 | tile compute + memory coalescing + occupancy | tiling + copy/compute pipeline + local memory 管理 | placement + movement + `reduction_state` + NoC lowering + elastic prefetch |
 
-这不是否定 CUDA / Ascend C 的适用性，而是边界不同：CUDA / Ascend C 主要解决有 global memory / GM 背景下的 tile 编程与内存层次管理；WSE 进一步把跨核 NoC movement、partial 合并、event-driven pipeline 和 local DRAM 波动暴露为算子编译的一等问题。
+这正是结论先行中“local memory -> 显式分布式数据流”的展开。更完整的 CUDA / Ascend C / Groq / Cerebras / Voxel 对照见 [wse_appendix_and_open_issues.md](./wse_appendix_and_open_issues.md)。
 
 ### 1.3 直接编程后果
 
@@ -240,11 +228,11 @@ Cost model 负责选择策略，判断 `reduce`、`allgather`、broadcast、ring
 
 ## 3. 核间通信的双重一等性：DDF 层是语义一等，HW 层是硬件一等
 
-WSE 的核间通信不能被视为普通 load/store 的组合优化。由于硬件 NoC 提供类集合通信能力，并可能提供 broadcast / multicast / allgather / reduce 等硬化通路，编程语言必须在两个层级同时承认核间通信的一等地位。
+WSE 的核间通信不能被视为普通 load/store 的组合优化。它在 DDF 层是语义一等公民，在 HW 层又可能对应 broadcast / multicast / allgather / reduce 等硬化 NoC collective。
 
 ### 3.1 DDF 层：语义一等
 
-DDF 层 IR 中，通信 op 表达的是语义和依赖，而不是某个固定软件搬运循环：
+DDF 层 IR 中，通信 op 表达的是数据流语义和依赖，而不是某个固定软件搬运循环：
 
 - `cc.allgather`
 - `cc.reduce`
@@ -254,23 +242,11 @@ DDF 层 IR 中，通信 op 表达的是语义和依赖，而不是某个固定�
 - `write_notify`
 - `on_arrive`
 
-它们回答的问题是：
-
-- 需要什么通信。
-- 通信服务于什么语义。
-- 数据是否允许流式消费。
-- 是否需要固定顺序。
-- 是否允许乱序到达。
-- 如何计数完成。
-- 如何绑定 consumer。
-
-例如 `cc.allgather` 在 DDF 层表示某个 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以被 lowering 成 bulk、tiled、ring 或 fallback p2p。
-
-DDF 层也不能只停留在抽象 collective 名称。由于 HW 层的 NoC collective 往往要求规则地址、规则 payload、规则 core group 和可支持 topology，DDF 层必须携带或可推导 layout、tiling、owner mapping、src/dst slice pattern、alignment、semantic tier、lowering_policy 和 fallback_policy。换言之，DDF 是可验证、可 lowering 的分布式数据流描述，而不是简单的通信 API 列表。
+这些 op 说明“需要什么通信、服务什么语义、如何与 consumer 和 event 绑定”。例如 `cc.allgather` 表示 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以在后续 lowering 中变成 bulk collective、ring、tiled multicast 或 fallback p2p。
 
 ### 3.2 HW 层：硬件一等
 
-HW 层不重新决定通信语义，但必须能表达硬件 NoC 指令。DDF 层的 `allgather` 不应默认 lowering 成 load/store loop，而应优先映射到：
+HW 层不重新决定通信语义，但必须能表达硬化 NoC collective。DDF 层的 `cc.allgather` 不应默认 lowering 成 load/store loop，而应优先尝试映射到：
 
 - NoC broadcast
 - NoC multicast
@@ -281,31 +257,7 @@ HW 层不重新决定通信语义，但必须能表达硬件 NoC 指令。DDF �
 
 fallback 才使用 `write_notify` 点对点拼装。
 
-错误分层是：
-
-```text
-DDF 层 allgather -> HW 层 load/store 循环
-```
-
-正确分层是：
-
-```text
-DDF 层 cc.allgather 表达语义与依赖
-    -> cost model 选择 bulk-HW / ring / tiled multicast / fallback p2p
-    -> HW 层映射到 NoC broadcast / multicast / collective DMA / runtime hook
-```
-
-HW 层可以有如下硬件 IR 表达面：
-
-```mlir
-hw.noc.broadcast %src, %dst, group=%row_group
-hw.noc.multicast %src, %dst, group=%rect_group
-hw.noc.allgather %src, %dst, group=%mesh_group
-hw.noc.reduce %partial, %out, op=sum, group=%tree_group
-hw.noc.wait %event
-```
-
-这些不是用户在 Alg 层手写的指令，也不是 DDF 层语义本身，而是 DDF 层 collective lowering 后选择的硬件实现。
+这要求 DDF 层提供可验证、可 lowering 的分布式数据流描述，但不要求用户在 Alg 层手写 NoC 指令。完整 descriptor、policy 和 verifier 规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
 ## 4. WSE 编程语言的真实挑战：通信、同步与 DRAM 不确定性的共同编译
 
@@ -330,30 +282,9 @@ Verifier 不能只检查 `merge` 是否存在，还要检查当前 lowering 是�
 
 ### 4.2 挑战二：硬化 collective 要求规则地址，通信必须由编译器给出
 
-硬件 broadcast / multicast / allgather / reduce 通常需要规则地址和规则 core group。它可能要求：
+硬件 broadcast / multicast / allgather / reduce 通常需要规则地址、规则 core group 和规则 payload。因此通信不能主要靠用户显式写 send / recv，也不能靠 HW 层临时拼 load/store；编译器必须从 placement、layout、consumer demand 和 `reduction_state` 中推导通信，并整理成 HW collective 可接受的数据流描述。
 
-- 源地址和目标地址按 block / tile 对齐。
-- payload size 满足最小 burst 粒度。
-- 源地址和目标地址具有规则 stride。
-- core group 能描述成 row / column / rectangle / tree group。
-- receive slot 生命周期静态可验证。
-- local tile layout 与 remote receive layout 可描述。
-- bank / alignment / packing 满足约束。
-
-因此通信不能主要靠用户显式写 send / recv，也不能靠 HW 层临时拼 load/store。编译器必须从 placement、layout、consumer demand 和 `reduction_state` 中推导通信，并尽量整理成硬件 collective 可接受的地址描述符。
-
-这反过来要求 placement 至少能携带或推导：
-
-- logical shard axis
-- physical core group
-- local tile layout
-- remote receive layout
-- alignment
-- stride
-- packing
-- collective compatibility
-
-不满足硬化 collective 约束时，才 fallback 到点对点 `write_notify`。
+不满足硬化 collective 约束时，DDF 层必须显式选择 pack/unpack、regular body + tail、`write_notify` 或拒绝当前 layout。完整字段和 verifier 规则见 IR 文档的 `CollectiveDescriptor` / `MovementPlan`。
 
 ### 4.3 挑战三：前同步推出后并发
 
@@ -489,19 +420,15 @@ decode 下激活小，权重是主要容量压力。FFN 的关键分叉是权重
 
 - split-k：沿收缩轴切，map 产生 `partial`，末端需要 `cc.reduce`，`reduction_state` 是 `sum` 退化态。
 - split-n：沿输出轴切，输出是 shard，本身不产生 sum partial。
-  它可能把通信压力前移为输入激活的 `cc.allgather`，或要求 down projection 改写为 shard-aware consumer。
+- consumer demand 可能派生 allgather、reduce 或 shard-aware 改写。
 
-这个场景证明：用户不需要手写 `allgather` 或 `reduce`。
-
-通信来自 placement、partial 解析和 shard consumer demand。
-
-DDF 层分别出现 `cc.reduce` 与 `cc.allgather`，HW 层可以 lowering 到硬件 broadcast、multicast、allgather、reduce 或 fallback `write_notify`。
+这个场景证明：通信来自 placement、partial 解析和 shard consumer demand，用户不需要手写 `allgather` 或 `reduce`。具体推导见 examples 的 FFN case。
 
 ### 6.2 FlashAttention：中间值过大
 
 FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解决方式不是新增一个黑盒 attention op，而是沿 softmax 归约轴 streaming，并用 Alg 层显式定义的 `@attn_online_state` 维护 running max、sum 和 accumulator。
 
-这个场景证明：`reduction_state` 让 full-axis op 在线化。`update` 处理每个 KV tile，`finalize` 做 `acc / l`；如果只是单核容量 streaming，可以没有跨核 `cc.*`。跨核 KV shard 的合并则属于第三个场景的分布 reduction。
+这个场景证明：`reduction_state` 让 full-axis op 在线化。单核容量 streaming 可以没有跨核 `cc.*`；跨核 KV shard 的合并则进入分布式 state merge。
 
 ### 6.3 Ring / KV shard：输入或 KV cache 过大
 
@@ -512,7 +439,7 @@ FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解�
 - decode：query 复制，KV shard，各核形成局部 `(m,l,acc)` state 后走 `cc.reduce {state=@attn_online_state}` merge 树。
 - prefill：Q 和 KV 都沿 seqlen shard，KV 段沿 ring 流动，每轮到达后对本核 Q 段做 online update。
 
-这个场景证明：movement 不是 `reduction_state` 本身。ring 是供数拓扑，reduce tree 是合 state 拓扑；是否允许乱序 merge 取决于 `reduction_state` 的语义档位，跨核流水依赖 `on_arrive`、notify、slot 和 epoch。
+这个场景证明：movement 不是 `reduction_state` 本身。ring 是供数拓扑，reduce tree 是合 state 拓扑；是否允许乱序 merge 取决于 state 的语义档位。
 
 ## 7. Verifier 与 Cost Model
 

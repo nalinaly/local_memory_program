@@ -588,7 +588,7 @@ HW 层不是被动接受 DDF op。硬化 collective 对规则地址、规则 pay
 
 ```text
 CollectiveDescriptor {
-  // 必需字段：判断 collective 基本语义和可验证性
+  // A. 语义必需字段：所有 cc.* 都必须形成
   op: allgather | broadcast | multicast | reduce | alltoall | permute
   group: CoreGroup
   src_owner: OwnerMapping
@@ -602,15 +602,17 @@ CollectiveDescriptor {
   lowering_policy: require_hw_collective | prefer_hw_collective | allow_fallback | force_notify
   fallback_policy: pack_unpack | regular_body_tail | write_notify | scalar_tiles | reject
 
-  // lowering 扩展字段：帮助 HW 层选择具体 collective、pack/unpack、tail split 或 fallback
-  core_order: CoreOrder
+  // B. HW 可映射性字段：尝试硬化 collective lowering 前必须 resolve
+  core_order: CoreOrder | derived_from_group
   src_layout: Layout
   dst_layout: Layout
   src_stride: Stride
   dst_stride: Stride
   alignment: bytes
-  padding: none | padded | tail_split
   topology: tree | ring | row | column | mesh | two_level | implementation_chosen
+
+  // C. 后端或 cost model 可补全的选择，但最终 HW lowering 前必须确定
+  padding: none | padded | tail_split
 }
 ```
 
@@ -618,17 +620,17 @@ CollectiveDescriptor {
 
 | 字段组 | 字段 | 作用 |
 |---|---|---|
-| 必需字段 | `op / group` | 描述 collective 类型和参与 core group |
-| 必需字段 | `src_owner / dst_owner` | 描述 movement 前后的 owner mapping |
-| 必需字段 | `src_slice_pattern / dst_slice_pattern` | 描述每个 core 的发送 / 接收 slice 规律 |
-| 必需字段 | `shard_scheme / tile_shape` | 描述 DDF tiling 和 shard 粒度 |
-| 必需字段 | `payload_bytes / semantic_tier` | 描述 payload 规模和 reduce / merge 的数值语义档位 |
-| 必需字段 | `lowering_policy / fallback_policy` | 描述必须硬化、优先硬化、允许 fallback 或强制 notify，以及 fallback 形态 |
-| lowering 扩展字段 | `core_order / topology` | 帮助 HW 层选择 tree、ring、row、column、mesh 或 two-level 实现 |
-| lowering 扩展字段 | `src_layout / dst_layout / stride / alignment` | 描述 HW collective 判断规则地址所需的 layout 信息 |
-| lowering 扩展字段 | `padding` | 描述 payload 是否 padded 或 tail split |
+| 语义必需字段 | `op / group` | 描述 collective 类型和参与 core group |
+| 语义必需字段 | `src_owner / dst_owner` | 描述 movement 前后的 owner mapping |
+| 语义必需字段 | `src_slice_pattern / dst_slice_pattern` | 描述每个 core 的发送 / 接收 slice 规律 |
+| 语义必需字段 | `shard_scheme / tile_shape` | 描述 DDF tiling 和 shard 粒度 |
+| 语义必需字段 | `payload_bytes / semantic_tier` | 描述 payload 规模和 reduce / merge 的数值语义档位 |
+| 语义必需字段 | `lowering_policy / fallback_policy` | 描述必须硬化、优先硬化、允许 fallback 或强制 notify，以及 fallback 形态 |
+| HW 可映射性字段 | `core_order / src_layout / dst_layout` | 描述 HW collective 判断参与顺序和 layout 所需的信息 |
+| HW 可映射性字段 | `src_stride / dst_stride / alignment / topology` | 描述规则地址、对齐和候选 topology |
+| 后端或 cost model 可补全字段 | `core_order=derived_from_group`、`topology=implementation_chosen`、`padding=padded/tail_split` | 可先保持 symbolic 或 implementation-chosen，但最终 HW lowering 前必须确定 |
 
-必需字段用于判断 collective 的基本语义和可验证性；lowering 扩展字段用于 HW 层选择具体 NoC collective、pack/unpack、tail split 或 fallback。DDF 中的 `cc.*` op 可以直接携带 descriptor，也可以由 placement、layout、tiling、consumer demand 和 `reduction_state` 语义定义推导 descriptor。无论来源如何，进入 HW lowering 前必须能形成完整 descriptor。
+语义必需字段用于判断 collective 的基本语义和可验证性；HW 可映射性字段用于判断能否进入硬化 NoC collective；可补全字段允许 DDF 保留少量后端选择空间。DDF 中的 `cc.*` op 可以直接携带 descriptor，也可以由 placement、layout、tiling、consumer demand 和 `reduction_state` 语义定义推导 descriptor。无论来源如何，每个 `cc.*` op 必须先形成语义必需字段；只有进入硬化 collective lowering 时，才要求 HW 可映射性字段全部 resolve。
 
 ### 9.2 `MovementPlan`
 
@@ -729,9 +731,9 @@ Verifier 只判断合法性和安全性，不做性能选择。
 8. **epoch 闭合**：跨 token 复用的 slot / counter / event 必须带 epoch，并检查跨 epoch outstanding。
 9. **dataflow 无非法环**：reduce tree 等普通 dataflow 必须无环；`ddf.ring` 按轮展开后检查有限轮、双缓冲和拓扑条件。
 10. **资源死锁自由**：slot 等待图无环；有界 buffer 不形成循环占用。
-11. **CollectiveDescriptor completeness**：每个 `cc.*` op 必须能生成完整 `CollectiveDescriptor`。若无法确定 group、core_order、src/dst owner mapping、src/dst slice pattern、payload、alignment、semantic_tier、lowering_policy 或 fallback_policy，则不能进入 HW collective lowering。
-12. **regular address requirement**：当 `lowering_policy=require_hw_collective` 时，descriptor 必须满足规则 core group、硬件支持的 payload、aligned src/dst address、regular stride、supported layout、supported topology 和 compatible semantic tier。不满足即 verifier error。
-13. **fallback 显式化**：当 `lowering_policy=prefer_hw_collective` 或 `allow_fallback` 且硬化 collective lowerability 不满足时，DDF 必须显式选择 `pack_unpack`、`regular_body_tail`、`write_notify`、`scalar_tiles` 或 `reject`，不能继续伪装成无约束硬化 collective。
+11. **CollectiveDescriptor completeness**：每个 `cc.*` op 必须能形成语义必需字段，包括 `op`、`group`、src/dst owner mapping、src/dst slice pattern、shard scheme、tile shape、payload、semantic tier、lowering_policy 和 fallback_policy。若该 op 进入 HW collective lowering，则必须进一步 resolve HW 可映射性字段，例如 core_order、src/dst layout、stride、alignment、padding 和 topology。若无法 resolve，则不能使用硬化 collective，必须按 lowering_policy 选择 fallback 或报错。
+12. **regular address requirement / policy 行为**：`require_hw_collective` 要求 HW 可映射性字段可 resolve 且满足规则 core group、硬件支持的 payload、aligned src/dst address、regular stride、supported layout、supported topology 和 compatible semantic tier，不满足即 verifier error。`prefer_hw_collective` 不满足时进入 fallback_policy。`allow_fallback` 可以不尝试硬化 collective，但仍需有足够信息生成 fallback dataflow。
+13. **fallback 显式化**：当 policy 允许 fallback 且硬化 collective lowerability 不满足时，DDF 必须显式选择 `pack_unpack`、`regular_body_tail`、`write_notify`、`scalar_tiles` 或 `reject`，不能继续伪装成无约束硬化 collective。
 14. **regular body + irregular tail split**：当大部分区域满足规则 payload / alignment / stride，但尾部不规则时，DDF 可以拆成 regular body 和 irregular tail；regular body 可走硬化 collective，tail 必须有独立 fallback plan。
 15. **semantic tier 与 topology 匹配**：`strict_ordered` 不允许 unordered on-arrive merge；`pairwise_tree` 必须使用固定 deterministic tree；`associative_reorderable` 可换 tree / k-ary tree 但仍需满足声明的确定性要求；只有 `commutative_unordered` 可使用 unordered arrival / unordered merge。
 16. **owner-changing transform 必须产生 MovementPlan**：对于 owner-changing `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast`、`ddf.redistribute`，verifier 必须看到合法 `MovementPlan`。若 plan 无法形成，则必须插入 pack/unpack、改变 tiling、选择 fallback，或拒绝当前 placement / layout。
@@ -862,6 +864,8 @@ HW 层可以在同一个 persistent kernel 中同时包含 tile compute 和 NoC 
 ## 13. Cost Model Hooks
 
 Cost model 不改变语义，只在 verifier 允许的策略空间内选择 lowering：
+
+Cost model 的输入是 verifier 已确认合法的 placement、`CollectiveDescriptor`、`MovementPlan`、buffer / prefetch 约束；输出是 lowering 选择，例如硬化 collective、pack/unpack + collective、regular body + tail、`write_notify` fallback 或改变 consumer 为 shard-aware。Cost model 不改变 Alg 语义，也不绕过 verifier。
 
 - `cc.allgather` 选择 bulk hardware collective、ring、tiled multicast、peer-segment stream 或 fallback p2p；
 - `cc.reduce` 选择固定树、k-ary tree、mesh-aware tree、硬化 reduce 或 programmable reduce tree；
