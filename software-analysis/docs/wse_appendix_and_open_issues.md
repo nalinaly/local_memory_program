@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文承接主文档之外的支撑材料：`reduction_state` 形式化、架构与编程模型对照、roadmap 和开放问题。它不作为理解 [wse_operator_language_requirements.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_operator_language_requirements.md) 的前置阅读，也不重复“WSE 算子语言为什么需要 placement / movement / reduction_state / event / prefetch”的主线论证。
+本文承接主文档之外的支撑材料：`reduction_state` 形式化、架构与编程模型对照、roadmap 和开放问题。它不作为理解 [wse_operator_language_requirements.md](./wse_operator_language_requirements.md) 的前置阅读，也不重复“WSE 算子语言为什么需要 placement / movement / reduction_state / event / prefetch”的主线论证。
 
 附录的职责是回答四类问题：
 
@@ -12,6 +12,8 @@
 4. 当前设计还有哪些需要继续验证的开放问题。
 
 ## 1. `reduction_state` 形式化
+
+本节是形式化补充；主文档只使用其结论，不要求读者先读本节。
 
 ### 1.1 online reduction monoid
 
@@ -103,19 +105,18 @@ out = acc / l
 
 `finalize` 不能提前塞进 `update` 或 `merge`，否则会用 partial 分母做归一化，并破坏 `merge` 的结合性。
 
-### 1.5 结合律、交换律与 deterministic mode
+### 1.5 结合律、交换律与 reduction 语义档位
 
-`merge @associative` 是拓扑自由的许可证。它允许编译器把跨核合并映射到二叉树、k-ary tree、mesh-aware tree 或 ring 展开后的流水。
+`merge` 的语义档位是拓扑自由度和到达顺序自由度的许可证。IR 应保留四档：
 
-`merge @commutative` 允许利用乱序到达。没有可交换性时，系统仍可用固定顺序链或固定拓扑树，但不能把结果顺序交给任意到达顺序。
-
-因此 IR 应保留多个语义档位：
-
-| 档位 | 允许的实现 | 适用场景 |
+| 语义档位 | 含义 | 编译器允许的通信策略 |
 |---|---|---|
-| fixed order | 固定顺序合并 | bitwise deterministic 需求 |
-| associative | 树形重排 | 大多数数值归约 |
-| associative + commutative | 乱序到达、任意树 | 可接受非 bitwise 稳定的高性能路径 |
+| `strict_ordered` | 固定顺序，偏向 bitwise 稳定 | 固定 reduce order，不允许乱序合并 |
+| `pairwise_tree` | 指定确定性两两树形相加 | 可使用固定 tree，结果可复现 |
+| `associative_reorderable` | 允许结合律重排，但不默认允许乱序 | 可选择不同 tree / k-ary tree |
+| `commutative_unordered` | 允许结合律 + 交换律，允许乱序到达与合并 | 可使用 `on_arrive` / counter / unordered collective |
+
+`pairwise_tree` 是 deterministic tree，不等同于 arbitrary associative reorder；它用于表达“允许树形相加，但要求固定树拓扑和可复现顺序”的场景。
 
 Verifier 检查合法性，cost model 选择拓扑。是否 bitwise deterministic 是语义约束，不应被后端隐式改变。
 
@@ -190,19 +191,25 @@ WSE 的 local DRAM 是每核私有，不能作为所有核共享的 global works
 
 因此，WSE 的 `cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.reduce` 在第二层 ddf IR 中是语义一等公民；在第三层 hardware / tile IR 中应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 或 runtime ABI hook，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
 
-### 2.4 Groq
+### 2.4 CUDA / Ascend C 中的全局 layout transform 与 WSE 的差异
+
+在 CUDA / Ascend C 中，transpose、tensor broadcast、reshape 这类 layout 或 shape 变换，即使涉及跨 block 或跨 AI Core 的数据重排，也通常可以借助 GM / global memory 作为中转。一个 kernel 可以写出新的 layout，后续 kernel 再读取新的 layout。
+
+WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此，任何会改变元素 owner core 的 layout transform 都不能被隐藏为普通 tensor op，而必须显式进入 movement IR。这个差异是 WSE 必须区分第一层 tensor 语义、第二层 distributed movement 语义和第三层硬件 NoC 指令的原因之一。
+
+### 2.5 Groq
 
 Groq 的关键对照点是纯 SRAM 和更强的静态可调度性。没有 WSE 这样的 per-core local DRAM S0 路径，编译器更容易把片上数据流、时间表和同步做成接近 cycle-exact 的静态安排。
 
 对 WSE 来说，Groq 的启发是：当没有 local DRAM 波动时，静态数据流和空间编译更自然；但 WSE 引入 local DRAM 后，容量更大，同时也引入 DRAM load 波动、prefetch 深度、bank/layout 和 slack window 问题。WSE 不应默认采用全局 Groq 式 cycle-exact 模型，而应把 async prefetch、multibuffer 和 event-driven pipeline 放进 IR。
 
-### 2.5 Cerebras
+### 2.6 Cerebras
 
 Cerebras 的对照点是 wafer-scale dataflow 和片上空间编排。原材料中的判断是：这类纯片上 / weight-streaming 机器在 decode 与 prefill 上的瓶颈与 WSE 不同，因为它没有 WSE 的 per-core local DRAM 容量泄压阀。
 
 对 WSE 的启发不是复制 Cerebras 的用户界面，而是确认一个边界：当工作负载进入 prefill / 大激活区，S0 被复用摊薄，S1 / S2 会重新成为主导，WSE 需要像 SRAM/dataflow 机器一样把 fabric、ring、compute-shift 和 mesh-aware scheduling 作为一等约束。
 
-### 2.6 Voxel
+### 2.7 Voxel
 
 Voxel 与 WSE 属于更接近的一类硬件设想：per-core DRAM / SRAM / NoC 组合，用近核 DRAM 换容量。它的材料价值在于提醒 WSE 设计不能只写理想化的 `bytes / bandwidth`，还要面对 bank、row-buffer、tile-to-core mapping 和 NoC hop。
 
@@ -217,7 +224,7 @@ Voxel 与 WSE 属于更接近的一类硬件设想：per-core DRAM / SRAM / NoC 
 
 原材料还指出一个关键分叉：Voxel 讨论中远端 DRAM 可达时，tensor-to-bank / tile-to-core mapping 是一阶杠杆；WSE 假设 local DRAM 严格私有时，跨核只能通过 L1/NoC/collective，`reduction_state` 和 movement 语义成为主要杠杆。
 
-### 2.7 WSE 的独特位置
+### 2.8 WSE 的独特位置
 
 WSE 处在 CUDA / Ascend C 与纯 SRAM dataflow 机器之间：
 
@@ -296,22 +303,8 @@ Sampling、top-p、prefix count、capacity routing 的 `cumsum` 属于 scan / ca
 | quantization 位宽 | decode 纯权重路径对位宽敏感 | 把 sub-byte 权重、packed layout、dequant fusion 放入 cost model |
 | MoE dynamic dispatch | 属于正交控制流 | 打通 `resident.lookup`、条件 prefetch、on-arrive 消费和 verifier |
 | source-tagged allgather | 普通 counter 不表达来源 | 为 peer-segment stream 建 source id / segment id / epoch 规则 |
-| deterministic mode | 结合律不等于 bitwise 稳定 | 为 fixed-order / associative / commutative 三档建立 lowering 约束 |
+| reduction 语义档位 | 结合律不等于 bitwise 稳定 | 为 `strict_ordered` / `pairwise_tree` / `associative_reorderable` / `commutative_unordered` 建立 lowering 约束 |
 | scan / prefix | 不属于当前 `finalize -> single result` 签名 | 设计 carry-and-emit operation，复用 reduction tree substrate |
 | ring verifier | 物理拓扑有环 | 按 rounds 展开，检查双缓冲、有限轮数和 slot/epoch |
 | mesh-aware tree | 小 payload reduce 是延迟约束 | 将 tree/ring/allgather 拓扑选择纳入 cost model |
 | prefill V4 映射 | 参考实现不等于 WSE 方案 | 明确 ring 是 WSE 自做 prefill 的方案，不把它写成 V4 reference 已有能力 |
-
-## 来源
-
-- `software-analysis/wse_reduction_state_dataflow.md`
-- `software-analysis/wse_local_memory_programming_model.md`
-- `software-analysis/ffn-flash-ring-opus-code.md`
-- `software-analysis/wse_document_revision_suggestions.md`
-- `software-analysis/wse_codex_refactor_execution_plan.md`
-- `software-analysis/wse_refactor_simplified_plan.md`
-- `software-analysis/wse_cuda_ascendc_comparison_plan.md`
-
-## 状态
-
-本轮重构完成：已合并 `reduction_state` 形式化、CUDA / Ascend C / Groq / Cerebras / Voxel 对照、roadmap 与开放问题。本文保持附录职责，不承载主文档主线论证。

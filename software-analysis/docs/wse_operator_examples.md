@@ -2,7 +2,7 @@
 
 ## 1. 示例文档定位
 
-本文用 FFN、FlashAttention、Ring / KV shard 三个代表场景验证主文档中的语言要求，并用 DeepSeek decode 一层做真实模型映射。它不重复硬件背景、主文档总论或完整 ddf IR 规范；IR 细节见 [wse_ir_and_hardware_mapping.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_ir_and_hardware_mapping.md)，`reduction_state` 形式化见 [wse_appendix_and_open_issues.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_appendix_and_open_issues.md)。
+本文用 FFN、FlashAttention、Ring / KV shard 三个代表场景验证主文档中的语言要求，并用 DeepSeek decode 一层做真实模型映射。它不重复硬件背景、主文档总论或完整 ddf IR 规范；IR 细节见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)，`reduction_state` 形式化见 [wse_appendix_and_open_issues.md](./wse_appendix_and_open_issues.md)。
 
 三个场景的共同问题是：L1 放不下某类操作数时，沿哪根轴切，产生什么 placement / partial，用什么 `reduction_state` 和 movement 消解。
 
@@ -33,16 +33,17 @@ decode 纯权重路径中，激活很小，主要压力是权重。FFN 的典型
 | 放不下什么 | 权重 |
 | 切哪根轴 | split-k 切收缩轴，或 split-n 切输出轴 |
 | placement | 权重 `shard<k>` 或 `shard<n>`；激活默认 `repl@l1` 或 derived shard |
-| 是否产生 partial | split-k 产生 `partial<k,sum>`；split-n 不产生 partial |
+| 是否产生 partial | split-k 产生 `partial<k,sum>`；split-n 本身不产生 sum partial |
 | `reduction_state` | `sum` 退化态 |
-| movement | split-k 用 `cc.reduce`；split-n 可能由 consumer demand 推导 `cc.allgather` |
+| movement | split-k 用 `cc.reduce`；split-n 可能把通信压力前移为输入激活 `cc.allgather`，或要求 consumer shard-aware |
 
 ### 3.2 split-k 与 split-n
 
 `out = h · w2^T`，`w2[hidden, inter]` 有两种主要切法：
 
 - **split-k**：切收缩轴 inter。每核算出 hidden 的部分和，输出是 `partial<inter,sum>`，末端一次 `cc.reduce @sum`。
-- **split-n**：切输出轴 hidden。每核算最终 hidden 片段，输出是 `shard<hidden>`，无末端 reduce；如果下游需要完整 `h`，由 placement propagation 推导 `cc.allgather`。
+- **split-n**：切输出轴 hidden。每核算最终 hidden 片段，输出是 `shard<hidden>`，本身不产生 sum partial。
+  如果 `w2` 的输入 `h` 来自上游 inter shard，而当前 down projection 需要完整 inter 参与本地收缩，则编译器需要在 `h` 上推导 `cc.allgather`，或选择改写成 shard-aware 的 down projection。
 
 用户第一层只表达权重 placement 意图，不手写 `allgather`、`reduce`、`send` 或 `wait`。collective 是第二层 ddf 的 derived op。
 
@@ -75,7 +76,7 @@ decode 纯权重路径中，激活很小，主要压力是权重。FFN 的典型
 }
 ```
 
-这里的 `cc.allgather` 是 placement propagation 推导的第二层语义 op。第三层可 lower 到硬件 bulk allgather / broadcast / multicast，prefill 大 payload 时也可 lower 到 tiled / ring，fallback 才是 `write_notify` 点对点数据流。
+这里的 `cc.allgather` 是 placement propagation 与 consumer demand 推导的第二层语义 op，用来解析 `shard<inter>` 输入供本地收缩使用；它不是 `partial<axis,op>` 的最终解析语义。第三层可 lower 到硬件 bulk allgather / broadcast / multicast，prefill 大 payload 时也可 lower 到 tiled / ring，fallback 才是 `write_notify` 点对点数据流。
 
 ### 3.4 第三层 lowering
 
@@ -102,7 +103,7 @@ Cost model 比较：
 
 ### 3.6 证明的语言要求
 
-FFN 证明了 placement 会推出 collective。`sum` 退化态、`partial` 类型、`cc.reduce`、`cc.allgather` 和硬件 collective lowering 都是必要表达面。
+FFN 证明了 placement 会推出 collective。`sum` 退化态、`partial` 类型、`cc.reduce`、shard movement 和硬件 collective lowering 都是必要表达面。
 
 ## 4. FlashAttention：中间值过大
 
@@ -261,13 +262,73 @@ Cost model 关注：
 
 Ring / KV shard 证明了 movement 必须是一等语义，且 `on_arrive` / notify / slot / epoch 是跨核流水的一部分，不是低层实现细节。
 
-## 6. DeepSeek decode 一层映射
+## 6. Shape/Layout Transform 示例：transpose 与 broadcast
 
-### 6.1 Scope
+### 6.1 transpose：owner-preserving
+
+```text
+X: [M, N], placement = shard(axis=0)
+Y = transpose(X): [N, M], placement = shard(axis=1)
+```
+
+输入按 M 轴切分。transpose 后，原 M 轴变成输出的 axis=1。如果输出 placement 也随轴变换为 `shard(axis=1)`，则每个元素的 owner core 不变。该操作可 lowering 为 `ddf.local_transpose` + placement metadata update，不需要跨核 movement。
+
+### 6.2 transpose：owner-changing
+
+```text
+X: [M, N], placement = shard(axis=0)
+Y = transpose(X): [N, M], placement = shard(axis=0)
+```
+
+输入按 M 切分，输出要求按 N 切分，元素 owner 发生变化。该操作不能作为普通 transpose lowering，必须显式表达为 `ddf.local_transpose` + `ddf.redistribute` / `cc.alltoall` / `cc.permute`。
+
+### 6.3 tensor broadcast：owner-preserving
+
+```text
+x: [M, 1], placement = shard(axis=0)
+y = broadcast(x): [M, N], placement = shard(axis=0)
+```
+
+每个 core 持有一段 M，对应输出也仍按 M 切分。每个 core 已经拥有生成本地输出 shard 所需的 `x`，因此可以 lowering 为 `ddf.local_broadcast`。
+
+### 6.4 tensor broadcast：owner-changing
+
+```text
+x: [M, 1], placement = shard(axis=0)
+y = broadcast(x): [M, N], placement = replica
+```
+
+输出要求每个 core 拥有完整 `[M,N]`，但每个 core 原来只拥有一段 M。该操作需要 `cc.allgather` / `cc.broadcast` / `cc.multicast` 后再 `ddf.local_broadcast`，不能作为普通 tensor broadcast。
+
+### 6.5 bias broadcast
+
+合法 local broadcast：
+
+```text
+x: [M, N], placement = shard(axis=0)
+bias: [N], placement = replica
+y = x + bias
+```
+
+`bias` 是 replica，每个 core 都拥有完整 bias。bias broadcast 到 `[M_local,N]` 是 `ddf.local_broadcast`，不需要通信。
+
+需要 movement 或 shard-aware 改写：
+
+```text
+x: [M, N], placement = shard(axis=0 over M)
+bias: [N], placement = shard(axis=0 over N)
+y = x + bias
+```
+
+每个 core 的 `x` shard 需要完整 N 维 bias，但 bias 被按 N 切分。此时需要 `cc.allgather(bias)` + `ddf.local_broadcast`，或将 add 改写为与 bias shard 兼容的 shard-aware consumer。
+
+## 7. DeepSeek decode 一层映射
+
+### 7.1 Scope
 
 本节只做映射表，说明 DeepSeek V4 decode 一层的算子如何落入三类场景或“不切”。它不是第二篇主文档，也不展开完整三层 capstone。
 
-### 6.2 Tensor / Weight Residency Assumption
+### 7.2 Tensor / Weight Residency Assumption
 
 | 类别 | 默认 residency / placement |
 |---|---|
@@ -276,7 +337,7 @@ Ring / KV shard 证明了 movement 必须是一等语义，且 `on_arrive` / not
 | 单 token 激活 / residual / HC 流 | `repl@l1` |
 | 小权重 / norm / RoPE / gate | 可 `repl`，用空闲 S1 换掉 S2 |
 
-### 6.3 Which Scenario Each Operator Belongs To
+### 7.3 Which Scenario Each Operator Belongs To
 
 | 算子 / 模块 | 放不下什么 | 归属场景 | 典型切法 | `reduction_state` | collective |
 |---|---|---|---|---|---|
@@ -291,7 +352,7 @@ Ring / KV shard 证明了 movement 必须是一等语义，且 `on_arrive` / not
 | MoE expert FFN | 权重 | 场景一 | up/gate split-n，down split-k | `sum` | expert partial 合并一次 reduce |
 | RMSNorm / residual / HC | 小激活 | 不切 | repl | 局部 sum 或 map | 无 |
 
-### 6.4 Collective Count
+### 7.4 Collective Count
 
 按现有材料，decode 一层关键结构性 collective：
 
@@ -300,11 +361,11 @@ Ring / KV shard 证明了 movement 必须是一等语义，且 `on_arrive` / not
 
 这些 collective 都由 placement 和 partial 推导，不是用户手写。解析为 `repl` 后，HC residual 流可以保持 `repl@l1`，层间不再额外 gather。
 
-### 6.5 Open Issues
+### 7.5 Open Issues
 
 DeepSeek 中 top-k block selection、MoE expert routing 属于数据依赖 dispatch。它们决定地址集合，不是 online reduction monoid 本身；本文把它们列为正交扩展，不把它们算作第四类“L1 放不下什么”的容量场景。
 
-## 7. 三个场景覆盖了哪些语言要求
+## 8. 三个场景覆盖了哪些语言要求
 
 | 语言要求 | FFN | FlashAttention | Ring / KV shard | DeepSeek 映射 |
 |---|---|---|---|---|
@@ -316,14 +377,3 @@ DeepSeek 中 top-k block selection、MoE expert routing 属于数据依赖 dispa
 | hardware collective | reduce / allgather | 主要 DMA + tile kernel | reduce / ring / fallback | NoC collective 由 ddf lowering |
 
 三场景覆盖的是三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放到开放问题中处理。
-
-## 来源
-
-- `software-analysis/ffn-flash-ring-opus-code.md`
-- `software-analysis/wse_local_memory_programming_model.md`
-- `software-analysis/wse_codex_refactor_execution_plan.md`
-- `software-analysis/wse_refactor_simplified_plan.md`
-
-## 状态
-
-本轮重构完成：已按统一模板迁移并压缩 FFN / FlashAttention / Ring / DeepSeek decode 映射。

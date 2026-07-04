@@ -85,6 +85,79 @@ Placement 还必须能携带或推导硬化 collective 需要的物理属性：
 
 形状不整除时，切分单元按 tile 静态分配；余数通过 ragged 静态布局和 offset / length 表处理，不靠运行时迁移来补救。
 
+### 3.1 Shape/Layout Transform 与 Redistribution 的边界
+
+`transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast` 这类 shape/layout op，在 WSE 上默认只允许 owner-preserving lowering。它们可以改变本核 tile 的逻辑 shape、stride、轴顺序或局部 layout，但不能隐式改变元素归属 core。
+
+定义：
+
+```text
+owner_in(x[i]) == owner_out(y[j])  => owner-preserving
+owner_in(x[i]) != owner_out(y[j])  => owner-changing
+```
+
+对于 `X[i,j] -> Y[j,i]` 的 transpose，如果 `owner_in(X[i,j]) == owner_out(Y[j,i])`，则它是 local transform；否则它是跨核 redistribution。对于 `x[i] -> y[i,k]` 的 tensor broadcast，如果生成 `y[i,k]` 的 core 已经拥有 `x[i]`，则它是 local broadcast；否则必须显式 movement。
+
+Owner-preserving transform 允许 lowering 为 local view、local stride change、local tile transpose、local tensor broadcast 或 local compute。Owner-changing transform 不允许静默 lowering，必须显式插入 `ddf.redistribute`、`cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.alltoall`、`cc.permute` 或 fallback `write_notify` 数据流，并由 verifier 检查地址规律、core group、slot、buffer、alignment 和硬件 collective 支持。
+
+`repl` tensor 的 transpose / tensor broadcast 在输出仍为 `repl` 时通常可在每个 replica 上 local lowering；但如果输出 placement 要求某个元素改由不同 core 拥有，仍按 owner-changing 处理。
+
+local transpose：
+
+```mlir
+%y = ddf.local_transpose %x
+     { perm = [1, 0] }
+```
+
+约束：该 op 必须 owner-preserving。
+
+transpose + redistribution：
+
+```mlir
+%t = ddf.local_transpose %x
+     { perm = [1, 0] }
+
+%y = ddf.redistribute %t
+     { from = shard(axis=1), to = shard(axis=0) }
+```
+
+local tensor broadcast：
+
+```mlir
+%y = ddf.local_broadcast %x
+     { from_shape = [M, 1], to_shape = [M, N] }
+```
+
+约束：生成本核输出 shard 所需输入必须已在本核 L1 可见。
+
+shard to replica 后再 local broadcast：
+
+```mlir
+%x_repl = ddf.cc.allgather %x_shard
+          { axis = M, group = %mesh }
+
+%y = ddf.local_broadcast %x_repl
+     { from_shape = [M, 1], to_shape = [M, N] }
+```
+
+root value 分发：
+
+```mlir
+%x_repl = ddf.cc.broadcast %x_local
+          { root = %core0, group = %row_group }
+```
+
+Tensor broadcast 与 NoC broadcast 是两个不同概念：
+
+| 概念 | 含义 | ddf 表达 |
+|---|---|---|
+| tensor broadcast | 张量 shape 语义，例如 `[M,1] -> [M,N]` | `ddf.local_broadcast`，必须 owner-preserving |
+| NoC broadcast | 跨核通信原语，例如某 core 将 L1 数据广播给一组 cores | `cc.broadcast` / `hw.noc.broadcast` |
+
+二者可能在 lowering 中组合，但不能用一个 `broadcast` op 同时表达。第二层 ddf IR 必须区分 `ddf.local_broadcast` 与 `cc.broadcast`。
+
+在 CUDA / Ascend C 中，owner-changing 的 transpose / broadcast 可以通过 GM / global memory 作为中转：先写出新 layout 到 GM，再由后续 kernel 读取。WSE 没有这种核间共享 workspace，因此 owner-changing transform 必须显式表达为 NoC movement，而不是普通 shape/layout op。
+
 ## 4. Tensor / State / Partial Type
 
 核心 tensor 类型：
@@ -390,7 +463,7 @@ prefetch 的目标是平滑 DRAM 波动、增加 overlap slack，而不是把整
 Verifier 只判断合法性和安全性，不做性能选择。
 
 1. **memory space 合法**：计算只读写本核 L1；`local_dram` 必须先进入 L1；`batch` 不作为内部 workspace。
-2. **placement closure**：`partial` 被 dense 消费前必须经 `cc.reduce`、`cc.allgather` 或等价解析路径。
+2. **placement closure**：`partial<axis, op>` 被 dense / repl consumer 消费前，必须经匹配的 `cc.reduce`、reduce-scatter 或合法 `reduction_state.merge` 路径解析；`shard<axis>` 若被需要 `repl` 的 consumer 消费，必须经 `cc.allgather`、broadcast / multicast 派生路径，或将 consumer 改写为 shard-aware。不得把 `partial` 仅通过 `cc.allgather` 当作最终 dense value 使用；`cc.allgather` 可以收集多个 partial 作为后续 reduce 的输入，但它本身不是 partial 的最终解析语义。
 3. **no full-axis materialization**：沿归约轴必须看完整轴的算子，必须经 online `reduction_state`，不得先 materialize 完整轴。
 4. **reduction_state legality**：state 恒定大小；`merge` 的语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 可结合性。
 5. **L1 residency**：标为 `l1` 的激活、中间值、reduction state 不能隐式 spill 到 `local_dram`。
@@ -400,8 +473,9 @@ Verifier 只判断合法性和安全性，不做性能选择。
 9. **dataflow 无非法环**：reduce tree 等普通 dataflow 必须无环；`ddf.ring` 按轮展开后检查有限轮、双缓冲和拓扑条件。
 10. **资源死锁自由**：slot 等待图无环；有界 buffer 不形成循环占用。
 11. **collective compatibility**：选择硬化 collective 时，layout、alignment、stride、packing、payload size、core group 和 receive layout 必须满足硬件约束。
-12. **prefetch buffer safety**：prefetch distance、buffer depth、L1 容量和 outstanding request 数必须静态安全。
-13. **hint 不改语义**：schedule hint 可影响 tiling、fusion、collective 倾向，但不得改变通信结构、数值语义档位或 residency 规则。
+12. **owner-preserving shape/layout transform**：对于 `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast` 等 op，verifier 必须计算或保守判断 transform 前后的 owner mapping。若 transform 被标记为 local / layout-only 但 owner mapping 改变，则 verifier 报错；若 transform 需要 owner-changing，则 IR 必须显式包含 movement / redistribution op。
+13. **prefetch buffer safety**：prefetch distance、buffer depth、L1 容量和 outstanding request 数必须静态安全。
+14. **hint 不改语义**：schedule hint 可影响 tiling、fusion、collective 倾向，但不得改变通信结构、数值语义档位或 residency 规则。
 
 ## 10. Hardware Tile IR
 
@@ -496,7 +570,16 @@ cc.reduce @online_softmax
   -> 每个节点执行 registered merge
 ```
 
-`@sum` 可使用更硬化的 add reduce；`@online_softmax` 的 merge 依赖运行时 max / rescale，reduce 节点必须能执行注册的 merge body 或调用对应 runtime hook。
+`hw.noc.reduce(op=sum)` 这类硬化 reduce 更适合 `sum`、`max`、`min` 等硬件原生归约。对于 `online_softmax.merge` 这类带 running max、rescale 和多字段 state 的 user-defined merge，第三层通常需要 programmable merge node、runtime hook，或 lowering 成 `write_notify + local merge` 的 reduce tree，而不应假设硬件 reduce 指令天然支持任意用户自定义 merge。
+
+| reduction 类型 | 可能 lowering |
+|---|---|
+| `sum` / `max` / `min` | `hw.noc.reduce` 或硬化 collective |
+| deterministic pairwise sum | 固定拓扑 `hw.noc.reduce` 或显式 tree |
+| `online_softmax.merge` | programmable merge node / runtime hook / `write_notify + local merge` |
+| arbitrary user-defined merge | 需要 verifier 判断是否可 lowering；否则 fallback |
+
+Fallback 路径是合法设计的一部分，不表示语义失败。它只说明当前硬件 collective 不能直接承接该 merge body 或地址形态。
 
 ### 11.4 tile compute lowering
 
@@ -518,15 +601,3 @@ Cost model 不改变语义，只在 verifier 允许的策略空间内选择 lowe
 - `cc.reduce` 选择固定树、k-ary tree、mesh-aware tree、硬化 reduce 或 programmable reduce tree；
 - prefetch 选择 tile 粒度、buffer depth、prefetch distance 和 outstanding 数；
 - S0 / S1 / S2 overlap 判断使用 slack window，而不是全局固定 cycle 表。
-
-## 来源
-
-- `software-analysis/wse_local_memory_programming_model.md`
-- `software-analysis/ffn-flash-ring-opus-code.md`
-- `software-analysis/wse_codex_refactor_execution_plan.md`
-- `software-analysis/wse_refactor_simplified_plan.md`
-- `software-analysis/wse_cuda_ascendc_comparison_plan.md`
-
-## 状态
-
-本轮重构完成：已合并 ddf IR 规范与 hardware / tile IR mapping，并明确 `cc.*` 到 `hw.noc.*` / runtime hook / fallback `write_notify` 的 lowering contract。

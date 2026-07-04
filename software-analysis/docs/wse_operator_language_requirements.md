@@ -101,7 +101,7 @@ decode 下单 token 激活小，权重或 KV 流经常把瓶颈钉在 S0。语�
 
 ## 2. 语言新要求
 
-本章只列出语言必须具备的表达能力，完整 ddf IR 与 hardware lowering 规范见 [wse_ir_and_hardware_mapping.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_ir_and_hardware_mapping.md)。
+本章只列出语言必须具备的表达能力，完整 ddf IR 与 hardware lowering 规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
 ### 2.1 memory space type
 
@@ -121,7 +121,11 @@ decode 下单 token 激活小，权重或 KV 流经常把瓶颈钉在 S0。语�
 - `replicate`：每核持有同一逻辑值。
 - `partial(axis, op)`：沿某个被分布的归约轴产生未消解部分结果。
 
-placement 决定 partial 是否产生；placement propagation 决定是否需要 `allgather`、`reduce`、`broadcast` 或 `multicast`。它不只是逻辑切分，还必须能推导或约束 physical core group、local tile layout、remote receive layout、alignment、stride、packing 和 collective compatibility。
+placement 决定数据如何分布，以及是否产生 partial。
+
+placement propagation 还决定 shard 是否需要 `allgather`、broadcast 或 `multicast`。
+
+partial 是否需要 `reduce` / merge，则由归约轴切分和 consumer 语义决定。placement 不只是逻辑切分，还必须能推导或约束 physical core group、local tile layout、remote receive layout、alignment、stride、packing 和 collective compatibility。
 
 ### 2.3 local map / tile compute
 
@@ -163,7 +167,17 @@ WSE 需要把 movement 作为第二层语义一等概念：
 
 这些 movement 可以 lowering 到第三层 NoC 硬件指令；不应默认降成普通 load/store 组合。
 
-### 2.6 event-driven pipeline
+### 2.6 Shape/Layout Transform 的 owner-preserving 约束
+
+在 WSE 上，`transpose`、`broadcast`、`reshape`、`expand`、`layout_cast` 等 shape/layout op 不能默认被视为全局重排。由于 WSE 没有核间共享 global memory workspace，普通 shape/layout op 只能在 owner-preserving 条件下作为本地变换：即变换前后每个元素的 owner core 不变。
+
+如果一个 sharded tensor 的 shape/layout transform 会改变元素归属，例如 `[M,N] shard(M)` transpose 后要求得到 `[N,M] shard(N)`，或者 `[M,1] shard(M)` broadcast 后要求得到 replicated `[M,N]`，则它不再是普通 local transform，而必须显式表达为 `ddf.redistribute`、`cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.alltoall` 或 `cc.permute` 等 movement。若硬件 NoC collective 无法满足对应地址规律，verifier 应拒绝或要求改变 placement / layout。
+
+因此，第一层 DSL 需要保留用户的逻辑 shape 语义，例如 `transpose`、tensor broadcast、`x + bias`；第二层 ddf IR 需要根据 placement 判断该语义是否 owner-preserving，并在 owner-changing 时显式插入 movement；第三层 hardware IR 只负责执行 local tile transform 或 NoC collective，不应反向猜测高层 tensor 语义。
+
+这条规则体现了 WSE 与 CUDA / Ascend C 的关键差异：在有 GM / global memory 的体系中，全局 transpose / broadcast 可以通过 workspace 或后续 kernel 兜底；在 WSE 中，owner-changing 的 shape/layout transform 必须进入第一层语义与第二层 movement IR，不能隐藏在普通 load/store 或 local DRAM 访问中。
+
+### 2.7 event-driven pipeline
 
 第二层 IR 不能只有 `send` 和 `wait`。跨核流水需要表达：
 
@@ -177,7 +191,7 @@ WSE 需要把 movement 作为第二层语义一等概念：
 
 默认同步模型不应是全局 barrier。接收方需要提前准备 slot / counter / epoch，数据到达后应能触发局部消费，而不是等待无关核。
 
-### 2.7 elastic prefetch / multibuffer
+### 2.8 elastic prefetch / multibuffer
 
 local DRAM load 存在 row-buffer、bank、burst、对齐和 prefetch 粒度带来的波动。prefetch 的目的不是让每个 tile 在精确 cycle 到达，而是提前暴露请求、平滑波动、给 overlap 留 slack。
 
@@ -189,13 +203,13 @@ local DRAM load 存在 row-buffer、bank、burst、对齐和 prefetch 粒度带�
 - slack window
 - capacity-safe scheduling
 
-### 2.8 verifier / cost model
+### 2.9 verifier / cost model
 
 Verifier 负责合法性，至少覆盖：
 
 - L1 residency 和 no spill 约束。
 - 禁止 full-axis materialization。
-- `reduction_state` state 大小、结合律、交换律和 deterministic mode。
+- `reduction_state` state 大小、结合律、交换律和 reduction 语义档位。
 - placement 闭合：`partial` 当 dense 用前必须解析。
 - slot / counter / epoch 配平。
 - collective compatibility。
@@ -286,6 +300,8 @@ WSE 的新诉求不能简单概括为“把算子写成 `map + reduction_state`�
 | `pairwise_tree` | 指定两两相加或固定树 | 可使用固定 tree，结果可复现 |
 | `associative_reorderable` | 允许结合律重排 | 可选择不同 tree / k-ary tree |
 | `commutative_unordered` | 允许乱序到达与合并 | 可使用 `on_arrive` / counter / unordered collective |
+
+`pairwise_tree` 是 deterministic tree，不等同于 arbitrary associative reorder；它用于表达“允许树形相加，但要求固定树拓扑和可复现顺序”的场景。
 
 Verifier 不能只检查 `merge` 是否存在，还要检查当前 lowering 是否违反该语义档位。
 
@@ -386,7 +402,11 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 - 使用哪个 `reduction_state`；
 - 可选 schedule hint，例如 tile、fusion 边界、collective 倾向或流水深度。
 
-用户不应手写底层 `send`、`wait`、`allgather` 或逐核程序。`partial`、`cc.reduce`、`cc.allgather`、broadcast 等应由 placement propagation、consumer demand 和 cost model 推导出来。
+用户不应手写底层 `send`、`wait`、`allgather` 或逐核程序。
+
+`partial` 解析应由 placement propagation 和 `reduction_state` 推导出 `cc.reduce` / merge 路径。
+
+shard movement 则由 consumer demand 和 cost model 推导出 `cc.allgather`、broadcast 等路径。
 
 ### 5.2 第二层 ddf IR：表达分布和通信语义
 
@@ -398,7 +418,7 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 - event：`write_notify`、`on_arrive`、counter、slot、epoch、source tag；
 - online `reduction_state` 的 `update`、`merge`、`finalize` 调用点。
 
-第二层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_ir_and_hardware_mapping.md)。
+第二层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
 ### 5.3 第三层 hardware / tile IR：本地程序视角，但能发起硬件通信
 
@@ -430,7 +450,7 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 
 ## 6. 三个代表场景摘要
 
-三个场景只在主文档中做摘要，长推导放到 [wse_operator_examples.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_operator_examples.md)。
+三个场景只在主文档中做摘要，长推导放到 [wse_operator_examples.md](./wse_operator_examples.md)。
 
 | 场景 | 放不下什么 | 切哪根轴 | 核心机制 | 证明的语言要求 |
 |---|---|---|---|---|
@@ -443,9 +463,14 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 decode 下激活小，权重是主要容量压力。FFN 的关键分叉是权重 placement：
 
 - split-k：沿收缩轴切，map 产生 `partial`，末端需要 `cc.reduce`，`reduction_state` 是 `sum` 退化态。
-- split-n：沿输出轴切，输出是 shard；如果下游需要完整中间激活，则由 placement propagation 推导 `cc.allgather`。
+- split-n：沿输出轴切，输出是 shard，本身不产生 sum partial。
+  它可能把通信压力前移为输入激活的 `cc.allgather`，或要求 down projection 改写为 shard-aware consumer。
 
-这个场景证明：用户不需要手写 `allgather` 或 `reduce`。通信来自 placement、partial 和 consumer demand。第二层出现 `cc.allgather` / `cc.reduce`，第三层可以 lowering 到硬件 broadcast、multicast、allgather、reduce 或 fallback `write_notify`。
+这个场景证明：用户不需要手写 `allgather` 或 `reduce`。
+
+通信来自 placement、partial 解析和 shard consumer demand。
+
+第二层分别出现 `cc.reduce` 与 `cc.allgather`，第三层可以 lowering 到硬件 broadcast、multicast、allgather、reduce 或 fallback `write_notify`。
 
 ### 6.2 FlashAttention：中间值过大
 
@@ -466,7 +491,7 @@ FlashAttention 的问题是分数矩阵 `QK^T` 不能 materialize 到 L1。解�
 
 ## 7. Verifier 与 Cost Model
 
-Verifier 与 cost model 分工不同：verifier 判断“是否合法”，cost model 判断“怎么更快”。完整规则见 [wse_ir_and_hardware_mapping.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_ir_and_hardware_mapping.md)。
+Verifier 与 cost model 分工不同：verifier 判断“是否合法”，cost model 判断“怎么更快”。完整规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
 ### 7.1 Verifier：保证合法性和安全性
 
@@ -474,8 +499,8 @@ Verifier 至少需要覆盖以下规则：
 
 - **L1 residency**：标为 `l1` 的激活、中间值和 `reduction_state` 不能 spill 到 `local_dram`，否则会和权重 / KV 抢 S0。
 - **no full-axis materialization**：沿归约轴需要看完整轴的算子，不能先 materialize 整轴再计算；必须经 online `reduction_state`。
-- **placement closure**：`partial` 当 dense 使用前必须通过 `cc.reduce`、`cc.allgather` 或等价解析路径消解。
-- **reduction_state legality**：state 大小恒定；`merge` 的结合律、交换律和 deterministic mode 与 lowering 策略匹配；`finalize` 不破坏 `merge` 的可结合性。
+- **placement closure**：`partial<axis, op>` 当 dense / repl consumer 使用前，必须通过匹配的 `cc.reduce`、reduce-scatter 或合法 `reduction_state.merge` 路径解析；`shard<axis>` 若被需要 `repl` 的 consumer 使用，才通过 `cc.allgather`、broadcast / multicast 派生路径解析，或将 consumer 改写为 shard-aware。
+- **reduction_state legality**：state 大小恒定；`merge` 的结合律、交换律和语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 的可结合性。
 - **collective compatibility**：placement、layout、alignment、stride、packing 和 core group 必须满足所选硬化 collective 的地址规律。
 - **slot / counter / epoch 配平**：每个 wait 的 producer 数、slot 生命周期和 epoch 复用必须静态配平，防止旧事件污染新 token 或覆盖未消费数据。
 - **dataflow 无非法环**：普通 reduce tree 必须无环；ring 这类有限轮 systolic 拓扑需要按轮展开后验证。
@@ -510,7 +535,7 @@ Verifier 不能为了性能改变语义；cost model 不能选择 verifier 不�
 
 ## 8. 一期范围与后续扩展
 
-一期目标是先把 decode、静态 shape 和确定性权重路径讲清楚。非一期内容放到 [wse_appendix_and_open_issues.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_appendix_and_open_issues.md)。
+一期目标是先把 decode、静态 shape 和确定性权重路径讲清楚。非一期内容放到 [wse_appendix_and_open_issues.md](./wse_appendix_and_open_issues.md)。
 
 ### 8.1 一期范围
 
@@ -543,22 +568,8 @@ Verifier 不能为了性能改变语义；cost model 不能选择 verifier 不�
 
 ### 8.3 后续扩展方向
 
-后续文档应继续拆分，而不是把所有内容塞回主文档：
+更多 IR 细节、示例推导和开放问题见以下支撑文档：
 
-- [wse_ir_and_hardware_mapping.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_ir_and_hardware_mapping.md)：补全第二层 IR、第三层 tile / hardware mapping、NoC collective lowering 和 verifier contract。
-- [wse_operator_examples.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_operator_examples.md)：按统一模板展开 FFN / FlashAttention / Ring，并保留 DeepSeek decode 一层映射。
-- [wse_appendix_and_open_issues.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_appendix_and_open_issues.md)：形式化 `reduction_state`，迁移架构长对照，并收纳 prefill、dynamic dispatch 和后续 cost model 问题。
-
-## 来源
-
-- `software-analysis/goal.txt`
-- `software-analysis/wse_local_memory_programming_model.md`
-- `software-analysis/ffn-flash-ring-opus-code.md`
-- `software-analysis/wse_document_revision_suggestions.md`
-- `software-analysis/wse_codex_refactor_execution_plan.md`
-- `software-analysis/wse_refactor_simplified_plan.md`
-- `software-analysis/wse_cuda_ascendc_comparison_plan.md`
-
-## 状态
-
-本轮重构完成：主文档第 0 至第 8 章已形成完整主线，支撑文档已按 IR / 示例 / 附录分工填充。
+- [WSE ddf IR 与 Hardware Mapping](./wse_ir_and_hardware_mapping.md)
+- [WSE 算子示例](./wse_operator_examples.md)
+- [WSE 附录与开放问题](./wse_appendix_and_open_issues.md)
