@@ -100,6 +100,17 @@ Placement 还必须能携带或推导硬化 collective 需要的物理属性：
 
 形状不整除时，切分单元按 tile 静态分配；余数通过 ragged 静态布局和 offset / length 表处理，不靠运行时迁移来补救。
 
+DDF 层还需要细化 `shard` / `partial` 的 scheme。Alg 层可以只表达 `shard / repl / partial` 的语义意图；DDF 层必须在 lowering 前将其细化为具体 shard_scheme、tile_shape 和 owner mapping，因为同样是 `shard(axis=0)`，对 HW collective lowerability 的影响可能完全不同。
+
+| placement scheme | 含义 | HW collective lowerability |
+|---|---|---|
+| `shard(axis, scheme=block)` | 每个 core 持有连续 block | 最适合硬化 collective |
+| `shard(axis, scheme=cyclic)` | 轮转分配 | 可能需要 gather / pack，或依赖硬件 stride 支持 |
+| `shard(axis, scheme=blocked_cyclic)` | block + cyclic | 取决于 tile / block 规律 |
+| `shard(axis, scheme=irregular)` | 不规则 owner mapping | 通常需要 pack/unpack、regular body + irregular tail split 或 fallback |
+| `partial(axis, op, scheme=block)` | 规则 partial | 适合固定 tree / reduce |
+| `partial(axis, op, scheme=irregular)` | 不规则 partial | 需要显式 merge plan 和 fallback_policy |
+
 ### 3.1 Shape/Layout Transform 与 Redistribution 的边界
 
 `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast` 这类 shape/layout op，在 WSE 上默认只允许 owner-preserving lowering。它们可以改变本核 tile 的逻辑 shape、stride、轴顺序或局部 layout，但不能隐式改变元素归属 core。
@@ -563,7 +574,144 @@ buffer depth absorbs jitter
 
 prefetch 的目标是平滑 DRAM 波动、增加 overlap slack，而不是把整层编成 cycle-exact 脚本。
 
-## 9. Verifier Rules
+## 9. Collective Lowerability Contract
+
+DDF 层的 `cc.allgather / cc.broadcast / cc.multicast / cc.reduce / cc.alltoall / cc.permute / ddf.redistribute` 不能只表达抽象通信语义，还必须携带或可推导出足够的 layout、tiling、core group、src/dst slice pattern、payload、alignment、semantic tier、topology、lowering_policy 和 fallback_policy，使 HW lowering 能判断该通信是否可映射到硬化 NoC collective。
+
+HW 层不是被动接受 DDF op。硬化 collective 对规则地址、规则 payload、规则 core group 和固定 topology 的要求，会反向约束 DDF 层的 placement、tiling、layout 和 movement plan。DDF verifier 必须在进入 HW lowering 前检查这些 lowerability 条件；若不满足，应选择 pack/unpack、regular body + irregular tail split、`write_notify` fallback，或要求上层改变 placement / layout。
+
+一句话口径：HW collective 的地址规律要求，会把 DDF 从“抽象通信 IR”提升为“带 layout / tiling / address-pattern 合同的 distributed dataflow IR”。这不会把 DDF 降成硬件寄存器级 IR；DDF 不暴露 NoC 指令 encoding、DMA channel 或寄存器细节，只提供 HW collective lowering 所需的结构化通信描述。
+
+### 9.1 `CollectiveDescriptor`
+
+`CollectiveDescriptor` 是 DDF collective 到 HW lowering 的结构化合同：
+
+```text
+CollectiveDescriptor {
+  op: allgather | broadcast | multicast | reduce | alltoall | permute
+  group: CoreGroup
+  core_order: CoreOrder
+  src_owner: OwnerMapping
+  dst_owner: OwnerMapping
+  src_slice_pattern: PerCoreSlicePattern
+  dst_slice_pattern: PerCoreSlicePattern
+  shard_scheme: block | cyclic | blocked_cyclic | irregular
+  tile_shape: Shape
+  src_layout: Layout
+  dst_layout: Layout
+  src_stride: Stride
+  dst_stride: Stride
+  payload_bytes: integer or symbolic
+  alignment: bytes
+  padding: none | padded | tail_split
+  semantic_tier: strict_ordered | pairwise_tree | associative_reorderable | commutative_unordered
+  topology: tree | ring | row | column | mesh | two_level | implementation_chosen
+  lowering_policy: require_hw_collective | prefer_hw_collective | allow_fallback | force_notify
+  fallback_policy: pack_unpack | regular_body_tail | write_notify | scalar_tiles | reject
+}
+```
+
+字段含义：
+
+| 字段组 | 作用 |
+|---|---|
+| `group / core_order / topology` | 描述参与 core group、顺序和候选 collective topology |
+| `src_owner / dst_owner` | 描述 movement 前后的 owner mapping |
+| `src_slice_pattern / dst_slice_pattern` | 描述每个 core 的发送 / 接收 slice 规律 |
+| `shard_scheme / tile_shape` | 描述 DDF tiling 和 shard 粒度 |
+| `src_layout / dst_layout / stride / alignment` | 描述 HW collective 判断规则地址所需的 layout 合同 |
+| `payload_bytes / padding` | 描述 payload 是否 uniform、是否 padded 或 tail split |
+| `semantic_tier` | 描述 reduce / merge 是否允许换树、乱序或 unordered 到达 |
+| `lowering_policy / fallback_policy` | 描述必须硬化、优先硬化、允许 fallback 或强制 notify，以及 fallback 形态 |
+
+DDF 中的 `cc.*` op 可以直接携带 descriptor，也可以由 placement、layout、tiling、consumer demand 和 `reduction_state` 合同推导 descriptor。无论来源如何，进入 HW lowering 前必须能形成完整 descriptor。
+
+### 9.2 `MovementPlan`
+
+`MovementPlan` 描述 owner-changing transform 或 `ddf.redistribute` 的完整 movement plan：
+
+```text
+MovementPlan {
+  logical_transform: transpose | broadcast | reshape | redistribute | custom
+  src_placement
+  dst_placement
+  owner_mapping_before
+  owner_mapping_after
+  per_src_core_tiles
+  per_dst_core_tiles
+  required_collective_class
+  pack_required: true | false
+  unpack_required: true | false
+  regular_region
+  tail_region
+  fallback_policy
+}
+```
+
+owner-changing `transpose / broadcast / reshape / layout_cast / redistribute` 不能只保留为一个抽象 `ddf.redistribute`。DDF 必须形成可验证的 `MovementPlan`，使 HW lowering 能判断它能否映射到 `alltoall / permute / multicast / broadcast`，或者必须 pack/unpack、regular body + irregular tail split、`write_notify` fallback，或者拒绝当前 layout / placement。
+
+### 9.3 `lowering_policy` 与 `fallback_policy`
+
+`lowering_policy` 表达 DDF 的 lowering intent，但不表达具体硬件指令 encoding：
+
+| policy | 含义 |
+|---|---|
+| `require_hw_collective` | 必须 lowering 到硬化 collective，不满足 lowerability 则 verifier error |
+| `prefer_hw_collective` | 优先硬化 collective，不满足 lowerability 则按 fallback_policy 退化 |
+| `allow_fallback` | 可直接选择 fallback，不要求先尝试硬化 collective |
+| `force_notify` | 强制使用 `write_notify` / event-driven fallback |
+
+`fallback_policy` 描述硬化 collective 不可用时的合法替代：
+
+| policy | 含义 |
+|---|---|
+| `pack_unpack` | pack 成规则 buffer，执行 collective，再 unpack |
+| `regular_body_tail` | regular body 走硬化 collective，irregular tail 走 fallback |
+| `write_notify` | 使用点对点 remote write + notify |
+| `scalar_tiles` | 用更细粒度 tile / scalar 发送不规则区域 |
+| `reject` | 不允许 fallback，要求改变 placement / layout 或报错 |
+
+### 9.4 Legality vs Profitability
+
+Collective lowerability 要区分 legality constraints 和 profitability constraints。
+
+Legality constraints 不满足时，某个硬化 collective 不能使用：
+
+- 硬件要求 group 是规则 row / column / mesh group；
+- payload 必须 uniform 或属于硬件支持的 symbolic uniform；
+- src / dst alignment 必须满足；
+- src / dst layout 和 stride 必须在硬件支持范围内；
+- topology 必须兼容 semantic tier；
+- user-defined multi-field merge 不能使用 `hw.noc.reduce(op=sum)` 伪装。
+
+Profitability constraints 不满足时，不一定非法，但可能不值得使用硬化 collective：
+
+- payload 太小；
+- pack/unpack 成本超过收益；
+- irregular tail 太大；
+- ring latency 大于 tree；
+- buffer pressure 太高；
+- fallback 更简单或更容易与 S0 / S1 overlap。
+
+DDF verifier 负责 legality；cost model 负责 profitability。二者都依赖 `CollectiveDescriptor`，但二者不能混淆：`require_hw_collective` 的 legality 失败是 verifier error；`prefer_hw_collective` 的 profitability 失败只是 lowering 选择 fallback。
+
+### 9.5 HW 约束对 DDF tiling 的反向影响
+
+HW collective lowerability 可能要求 DDF 调整 tiling，而不是被动接受 Alg 层给出的抽象 shard。DDF 可以做：
+
+- tile normalization；
+- padding；
+- peeling；
+- split regular body + irregular tail；
+- change tile_shape；
+- change shard granularity；
+- choose row-wise / column-wise / two-level topology；
+- insert pack/unpack buffer；
+- change consumer to shard-aware。
+
+例如 Alg 层只表达 `X shard(axis=0)` 时，DDF 可以选择 `shard(axis=0, scheme=block, tile=128 rows)`，将不整除尾部拆成 irregular tail fallback，以满足 HW collective 对 uniform payload 和 alignment 的要求。HW 约束只反向约束 DDF 的 layout / tiling / movement plan，不改变 Alg 层的数学语义。
+
+## 10. Verifier Rules
 
 Verifier 只判断合法性和安全性，不做性能选择。
 
@@ -577,16 +725,22 @@ Verifier 只判断合法性和安全性，不做性能选择。
 8. **epoch 闭合**：跨 token 复用的 slot / counter / event 必须带 epoch，并检查跨 epoch outstanding。
 9. **dataflow 无非法环**：reduce tree 等普通 dataflow 必须无环；`ddf.ring` 按轮展开后检查有限轮、双缓冲和拓扑条件。
 10. **资源死锁自由**：slot 等待图无环；有界 buffer 不形成循环占用。
-11. **collective compatibility**：选择硬化 collective 时，layout、alignment、stride、packing、payload size、core group 和 receive layout 必须满足硬件约束。
-12. **owner-preserving shape/layout transform**：对于 `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast` 等 op，verifier 必须计算或保守判断 transform 前后的 owner mapping。若 transform 被标记为 local / layout-only 但 owner mapping 改变，则 verifier 报错；若 transform 需要 owner-changing，则 IR 必须显式包含 movement / redistribution op。
-13. **prefetch buffer safety**：prefetch distance、buffer depth、L1 容量和 outstanding request 数必须静态安全。
-14. **hint 不改语义**：schedule hint 可影响 tiling、fusion、collective 倾向，但不得改变通信结构、数值语义档位或 residency 规则。
+11. **CollectiveDescriptor completeness**：每个 `cc.*` op 必须能生成完整 `CollectiveDescriptor`。若无法确定 group、core_order、src/dst owner mapping、src/dst slice pattern、payload、alignment、semantic_tier、lowering_policy 或 fallback_policy，则不能进入 HW collective lowering。
+12. **regular address requirement**：当 `lowering_policy=require_hw_collective` 时，descriptor 必须满足规则 core group、硬件支持的 payload、aligned src/dst address、regular stride、supported layout、supported topology 和 compatible semantic tier。不满足即 verifier error。
+13. **fallback 显式化**：当 `lowering_policy=prefer_hw_collective` 或 `allow_fallback` 且硬化 collective lowerability 不满足时，DDF 必须显式选择 `pack_unpack`、`regular_body_tail`、`write_notify`、`scalar_tiles` 或 `reject`，不能继续伪装成无约束硬化 collective。
+14. **regular body + irregular tail split**：当大部分区域满足规则 payload / alignment / stride，但尾部不规则时，DDF 可以拆成 regular body 和 irregular tail；regular body 可走硬化 collective，tail 必须有独立 fallback plan。
+15. **semantic tier 与 topology 匹配**：`strict_ordered` 不允许 unordered on-arrive merge；`pairwise_tree` 必须使用固定 deterministic tree；`associative_reorderable` 可换 tree / k-ary tree 但仍需满足声明的确定性要求；只有 `commutative_unordered` 可使用 unordered arrival / unordered merge。
+16. **owner-changing transform 必须产生 MovementPlan**：对于 owner-changing `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast`、`ddf.redistribute`，verifier 必须看到合法 `MovementPlan`。若 plan 无法形成，则必须插入 pack/unpack、改变 tiling、选择 fallback，或拒绝当前 placement / layout。
+17. **collective compatibility**：选择硬化 collective 时，layout、alignment、stride、packing、payload size、core group、receive layout、topology 和 semantic_tier 必须满足硬件约束。
+18. **owner-preserving shape/layout transform**：对于 `transpose`、tensor broadcast、`reshape`、`expand`、`layout_cast` 等 op，verifier 必须计算或保守判断 transform 前后的 owner mapping。若 transform 被标记为 local / layout-only 但 owner mapping 改变，则 verifier 报错；若 transform 需要 owner-changing，则 IR 必须显式包含 movement / redistribution op。
+19. **prefetch buffer safety**：prefetch distance、buffer depth、L1 容量和 outstanding request 数必须静态安全。
+20. **hint 不改语义**：schedule hint 可影响 tiling、fusion、collective 倾向、lowering_policy 和 fallback_policy，但不得改变通信结构、数值语义档位或 residency 规则。
 
-## 10. Hardware Tile IR
+## 11. Hardware Tile IR
 
 HW 层仍然以每个 core 的本地程序为视角，但该程序可以发起 DMA、prefetch、event wait 和 NoC collective 指令。HW 层不重新推导 collective 的语义，但必须保留承接硬件 collective 的表达面。
 
-### 10.1 tile compute
+### 11.1 tile compute
 
 HW 层 tile compute 承接 DDF 层 `ddf.k.*` 和 `reduce.update/merge/finalize` 的本地 body：
 
@@ -596,7 +750,7 @@ HW 层 tile compute 承接 DDF 层 `ddf.k.*` 和 `reduce.update/merge/finalize` 
 - `reduce.merge @sum` -> 本地 add / reduce add；
 - `reduce.merge @attn_online_state` -> max 对齐、rescale、accumulate。
 
-### 10.2 `load_dram` / `prefetch`
+### 11.2 `load_dram` / `prefetch`
 
 `move.dram_to_l1` 和 `prefetch` lowering 到 HW 层 DMA / load pipeline：
 
@@ -608,7 +762,7 @@ HW 层 tile compute 承接 DDF 层 `ddf.k.*` 和 `reduce.update/merge/finalize` 
 
 prefetch 不承诺全局 cycle-exact 到达，只提供 slack window 和 buffer depth 来吸收 local DRAM 波动。
 
-### 10.3 NoC collective instructions
+### 11.3 NoC collective instructions
 
 HW 层必须能表达硬件 NoC collective：
 
@@ -622,11 +776,11 @@ hw.noc.wait %event
 
 这些不是 Alg 层用户指令，也不是 DDF 层语义本身，而是 DDF 层 `cc.*` lowering 后选择的硬件实现。
 
-### 10.4 fallback `write_notify`
+### 11.4 fallback `write_notify`
 
 当硬化 collective 的地址、layout、alignment、stride、packing 或 core group 约束无法满足时，lowering 必须回退到 `write_notify` / `on_arrive` 的点对点数据流，而不是伪装成硬件 collective。
 
-## 11. Lowering Contract to Hardware IR
+## 12. Lowering Contract to Hardware IR
 
 ddf lowering 到 HW 层时遵守以下边界：
 
@@ -634,7 +788,7 @@ ddf lowering 到 HW 层时遵守以下边界：
 - HW 层承接硬件实现：tile compute、DMA、prefetch、NoC collective、event wait、runtime ABI hook。
 - HW 层不重新决定 `partial` 如何解析，也不把 `allgather` 默认拆成普通 load/store loop。
 
-### 11.1 Collective lowering 优先级
+### 12.1 Collective lowering 优先级
 
 `cc.*` lowering 的优先级：
 
@@ -653,7 +807,7 @@ hw.noc.reduce %partial, %out, op=sum, group=%tree_group
 hw.noc.wait %event
 ```
 
-### 11.2 `cc.allgather` lowering contract
+### 12.2 `cc.allgather` lowering contract
 
 ```text
 cc.allgather
@@ -664,7 +818,7 @@ cc.allgather
 
 硬化 allgather 需要规则地址；不满足时不能伪装成硬件 collective，必须 fallback。
 
-### 11.3 `cc.reduce` lowering contract
+### 12.3 `cc.reduce` lowering contract
 
 ```text
 cc.reduce @sum
@@ -689,7 +843,7 @@ cc.reduce @attn_online_state
 
 Fallback 路径是合法设计的一部分，不表示语义失败。它只说明当前硬件 collective 不能直接承接该 merge body 或地址形态。
 
-### 11.4 tile compute lowering
+### 12.4 tile compute lowering
 
 `ddf.k.*` 和 `reduce.update/merge/finalize` 的本地 body lowering 到 HW 层 tile IR / PTO-like kernel：
 
@@ -701,7 +855,7 @@ Fallback 路径是合法设计的一部分，不表示语义失败。它只说�
 
 HW 层可以在同一个 persistent kernel 中同时包含 tile compute 和 NoC hook，但跨核通信的语义仍来自 ddf。
 
-## 12. Cost Model Hooks
+## 13. Cost Model Hooks
 
 Cost model 不改变语义，只在 verifier 允许的策略空间内选择 lowering：
 

@@ -249,6 +249,8 @@ DDF 层 IR 中，通信 op 表达的是语义和依赖，而不是某个固定�
 
 例如 `cc.allgather` 在 DDF 层表示某个 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以被 lowering 成 bulk、tiled、ring 或 fallback p2p。
 
+DDF 层也不能只停留在抽象 collective 名称。由于 HW 层的 NoC collective 往往要求规则地址、规则 payload、规则 core group 和可支持 topology，DDF 层必须携带或可推导 layout、tiling、owner mapping、src/dst slice pattern、alignment、semantic tier、lowering_policy 和 fallback_policy。换言之，DDF 是可验证、可 lowering 的 distributed dataflow contract，而不是简单的通信 API 列表。
+
 ### 3.2 HW 层：硬件一等
 
 HW 层不重新决定通信语义，但必须能表达硬件 NoC 指令。DDF 层的 `allgather` 不应默认 lowering 成 load/store loop，而应优先映射到：
@@ -423,6 +425,8 @@ DDF 层是 WSE 相对 GPU-style tile DSL 的核心增量。它显式表达：
 - online `reduction_state` 的 `update`、`merge`、`finalize` 调用点。
 
 DDF 层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
+
+在 CUDA / Ascend C 中，不规则 layout transform 常可借助 GM / global memory 中转；在 WSE 中，local DRAM 私有，跨核 movement 不能隐式退回共享 GM workspace，因此地址规律会成为 collective lowerability 的一等约束。这个约束反馈到 DDF 的 tiling、layout 和 movement plan，但不改变 Alg 层数学语义。
 
 ### 5.3 HW 层 IR：本地程序视角，但能发起硬件通信
 

@@ -143,19 +143,27 @@ WSE 的 local DRAM 是每核私有，不能作为所有核共享的 global works
 
 WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此，任何会改变元素 owner core 的 layout transform 都不能被隐藏为普通 tensor op，而必须显式进入 movement IR。这个差异是 WSE 必须区分 Alg 层 tensor 语义、DDF 层 distributed movement 语义和 HW 层硬件 NoC 指令的原因之一。
 
-### 2.5 Groq
+### 2.5 Collective lowerability 与地址规律
+
+在 CUDA / Ascend C 中，地址不规则通常首先是访存效率问题：kernel 可以从 GM / global memory 做 irregular read，再把规则或不规则结果写回 GM；后续 kernel 再从 GM 读取新的 layout。
+
+在 WSE 中，local DRAM 是每核私有的，不构成跨核共享 workspace。远端 core 不能直接随机读取本 core 的 local DRAM。跨核 movement 主要依赖 NoC collective、multicast、allgather、alltoall 或 `write_notify`。因此，地址不规则不仅是性能问题，还可能成为 NoC collective lowerability 问题。
+
+这也是 DDF 层必须显式携带 layout / tiling / address-pattern 合同的原因。后续需要进一步明确各类硬化 collective 对 src/dst layout、alignment、payload、core group 和 topology 的要求，并把这些要求反馈到 DDF verifier 与 cost model。
+
+### 2.6 Groq
 
 Groq 的关键对照点是纯 SRAM 和更强的静态可调度性。没有 WSE 这样的 per-core local DRAM S0 路径，编译器更容易把片上数据流、时间表和同步做成接近 cycle-exact 的静态安排。
 
 对 WSE 来说，Groq 的启发是：当没有 local DRAM 波动时，静态数据流和空间编译更自然；但 WSE 引入 local DRAM 后，容量更大，同时也引入 DRAM load 波动、prefetch 深度、bank/layout 和 slack window 问题。WSE 不应默认采用全局 Groq 式 cycle-exact 模型，而应把 async prefetch、multibuffer 和 event-driven pipeline 放进 IR。
 
-### 2.6 Cerebras
+### 2.7 Cerebras
 
 Cerebras 的对照点是 wafer-scale dataflow 和片上空间编排。原材料中的判断是：这类纯片上 / weight-streaming 机器在 decode 与 prefill 上的瓶颈与 WSE 不同，因为它没有 WSE 的 per-core local DRAM 容量泄压阀。
 
 对 WSE 的启发不是复制 Cerebras 的用户界面，而是确认一个边界：当工作负载进入 prefill / 大激活区，S0 被复用摊薄，S1 / S2 会重新成为主导，WSE 需要像 SRAM/dataflow 机器一样把 fabric、ring、compute-shift 和 mesh-aware scheduling 作为一等约束。
 
-### 2.7 Voxel
+### 2.8 Voxel
 
 Voxel 与 WSE 属于更接近的一类硬件设想：per-core DRAM / SRAM / NoC 组合，用近核 DRAM 换容量。它的材料价值在于提醒 WSE 设计不能只写理想化的 `bytes / bandwidth`，还要面对 bank、row-buffer、tile-to-core mapping 和 NoC hop。
 
@@ -170,7 +178,7 @@ Voxel 与 WSE 属于更接近的一类硬件设想：per-core DRAM / SRAM / NoC 
 
 原材料还指出一个关键分叉：Voxel 讨论中远端 DRAM 可达时，tensor-to-bank / tile-to-core mapping 是一阶杠杆；WSE 假设 local DRAM 严格私有时，跨核只能通过 L1/NoC/collective，`reduction_state` 和 movement 语义成为主要杠杆。
 
-### 2.8 WSE 的独特位置
+### 2.9 WSE 的独特位置
 
 WSE 处在 CUDA / Ascend C 与纯 SRAM dataflow 机器之间：
 
@@ -253,4 +261,5 @@ Sampling、top-p、prefix count、capacity routing 的 `cumsum` 属于 scan / ca
 | scan / prefix | 不属于当前 `finalize -> single result` 签名 | 设计 carry-and-emit operation，复用 reduction tree substrate |
 | ring verifier | 物理拓扑有环 | 按 rounds 展开，检查双缓冲、有限轮数和 slot/epoch |
 | mesh-aware tree | 小 payload reduce 是延迟约束 | 将 tree/ring/allgather 拓扑选择纳入 cost model |
+| collective lowerability | 硬化 NoC collective 受地址规律约束 | 明确最小合法 `CollectiveDescriptor`、哪些 irregular pattern 可 pack/unpack、regular body + tail split 的 cost model、以及 `require_hw_collective / prefer_hw_collective / allow_fallback` 默认策略 |
 | prefill V4 映射 | 参考实现不等于 WSE 方案 | 明确 ring 是 WSE 自做 prefill 的方案，不把它写成 V4 reference 已有能力 |
