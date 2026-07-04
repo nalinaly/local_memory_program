@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WSE 算子语言新诉求 | 概要</title>
+  <style>
+    :root {
+      --bg: #f7f8f3;
+      --panel: #ffffff;
+      --ink: #1f2933;
+      --muted: #637083;
+      --line: #d9ded6;
+      --teal: #147d73;
+      --blue: #2f5f9e;
+      --amber: #a66612;
+      --rose: #a33f54;
+      --green: #3f7d4f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.55;
+    }
+    a { color: inherit; }
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      padding: 10px 18px;
+      background: rgba(247, 248, 243, 0.96);
+      border-bottom: 1px solid var(--line);
+      overflow-x: auto;
+    }
+    .nav a {
+      flex: 0 0 auto;
+      padding: 7px 10px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      text-decoration: none;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .nav a.active {
+      border-color: var(--teal);
+      color: var(--teal);
+      font-weight: 700;
+    }
+    main {
+      width: min(1180px, calc(100% - 32px));
+      margin: 0 auto;
+      padding: 26px 0 48px;
+    }
+    .hero {
+      padding: 28px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    .eyebrow {
+      margin: 0 0 8px;
+      color: var(--teal);
+      font-weight: 800;
+      letter-spacing: 0;
+      font-size: 13px;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(30px, 5vw, 56px);
+      line-height: 1.08;
+      letter-spacing: 0;
+      max-width: 980px;
+    }
+    h2 {
+      margin: 32px 0 14px;
+      font-size: 24px;
+      letter-spacing: 0;
+    }
+    h3 {
+      margin: 0 0 8px;
+      font-size: 17px;
+      letter-spacing: 0;
+    }
+    p { margin: 0; }
+    .lead {
+      max-width: 900px;
+      margin-top: 16px;
+      color: var(--muted);
+      font-size: 17px;
+    }
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(110px, 1fr));
+      gap: 8px;
+      margin-top: 24px;
+    }
+    .step {
+      min-height: 86px;
+      padding: 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fbfcf8;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .step strong {
+      display: block;
+      color: var(--ink);
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+    }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .card {
+      padding: 18px;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    .card.teal { border-top: 4px solid var(--teal); }
+    .card.blue { border-top: 4px solid var(--blue); }
+    .card.amber { border-top: 4px solid var(--amber); }
+    .card.rose { border-top: 4px solid var(--rose); }
+    .card.green { border-top: 4px solid var(--green); }
+    .muted { color: var(--muted); }
+    .tagline {
+      display: inline-block;
+      margin-bottom: 8px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    ul {
+      margin: 10px 0 0;
+      padding-left: 18px;
+    }
+    li { margin: 5px 0; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      overflow: hidden;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
+    th, td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-size: 13px;
+      background: #fbfcf8;
+    }
+    tr:last-child td { border-bottom: 0; }
+    code {
+      padding: 1px 5px;
+      border-radius: 6px;
+      background: #eef2ea;
+      color: #263238;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.92em;
+    }
+    .footer {
+      margin-top: 34px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    @media (max-width: 920px) {
+      .flow, .grid, .grid.two { grid-template-columns: 1fr; }
+      .hero { padding: 20px; }
+      main { width: min(100% - 20px, 1180px); }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav" aria-label="WSE docs overview navigation">
+    <a class="active" href="wse_operator_language_requirements.html">语言诉求</a>
+    <a href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
+    <a href="wse_operator_examples.html">示例 Casebook</a>
+    <a href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
+    <a href="wse_operator_language_requirements.md">源 Markdown</a>
+  </nav>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">主文档概要</p>
+      <h1>WSE local memory 迫使算子语言显式表达分布式数据流</h1>
+      <p class="lead">核心不是新增几个通信 API，而是把 owner、placement、movement、reduction_state、event 和 HW collective 可映射性放进语言与 IR 的表达面。</p>
+
+      <div class="flow" aria-label="主线流程">
+        <div class="step"><strong>local memory 私有化</strong>跨核 shared global memory 兜底消失。</div>
+        <div class="step"><strong>owner 显式化</strong>每个元素归属哪个 core 必须可判断。</div>
+        <div class="step"><strong>placement 显式化</strong>shard、replica、partial 不再隐含。</div>
+        <div class="step"><strong>movement 显式化</strong>owner-changing 不能伪装成本地 op。</div>
+        <div class="step"><strong>reduction_state 显式化</strong>跨核 partial / state merge 需要数学语义定义。</div>
+        <div class="step"><strong>DDF 数据流</strong>collective、event、slot、counter 进入 IR。</div>
+        <div class="step"><strong>HW 可映射性</strong>NoC collective 需要规则地址和 payload。</div>
+        <div class="step"><strong>verifier / cost model</strong>判断合法性、收益和 fallback。</div>
+      </div>
+    </section>
+
+    <h2>语言新增的一等概念</h2>
+    <section class="grid">
+      <article class="card teal">
+        <span class="tagline">Memory</span>
+        <h3>memory space type</h3>
+        <p class="muted">区分 <code>l1</code>、<code>local_dram</code>、<code>batch</code>，计算只直接读写本核 L1 SRAM。</p>
+      </article>
+      <article class="card blue">
+        <span class="tagline">Placement</span>
+        <h3>owner / placement</h3>
+        <p class="muted">表达 <code>shard</code>、<code>repl</code>、<code>partial</code>，让 consumer demand 能推出 movement 或 reduce。</p>
+      </article>
+      <article class="card amber">
+        <span class="tagline">State</span>
+        <h3>reduction_state</h3>
+        <p class="muted">用 <code>fields/init/update/merge/finalize</code> 定义在线归约，避免 materialize full-axis 中间值。</p>
+      </article>
+      <article class="card rose">
+        <span class="tagline">Movement</span>
+        <h3>collective / event</h3>
+        <p class="muted">把 <code>cc.allgather</code>、<code>cc.reduce</code>、<code>on_arrive</code>、notify 作为分布式数据流描述。</p>
+      </article>
+    </section>
+
+    <h2>硬件事实与直接编程后果</h2>
+    <section class="grid two">
+      <article class="card">
+        <h3>WSE 的关键事实</h3>
+        <ul class="muted">
+          <li>计算指令直接读写本核 <code>L1</code>，不能直接在 <code>local_dram</code> 上计算。</li>
+          <li>每核有私有 <code>local_dram</code>，不能被远端 core 当作共享 workspace 随机访问。</li>
+          <li>所有核的 L1 通过 NoC movement 可达，跨核供数需要显式通信与事件。</li>
+          <li><code>batch_memory</code> 是对外 I/O 边界，不应作为算子内部 global workspace。</li>
+        </ul>
+      </article>
+      <article class="card">
+        <h3>直接编程后果</h3>
+        <ul class="muted">
+          <li>partial 不能默认落到 GM / HBM 后由下一 kernel combine。</li>
+          <li>owner-changing transform 不能隐式退回普通 load/store 或 local DRAM 访问。</li>
+          <li>通信、同步、L1 residency、DRAM prefetch 和 buffering 必须进入 IR。</li>
+          <li>硬化 NoC collective 的可映射性会反向约束 DDF layout 与 tiling。</li>
+        </ul>
+      </article>
+    </section>
+
+    <h2>S0 / S1 / S2 三条流水</h2>
+    <table>
+      <thead>
+        <tr><th>流水</th><th>路径</th><th>承载内容</th><th>语言含义</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>S0</td><td>local DRAM -> L1</td><td>权重、KV cache、prefetch tile</td><td>需要 <code>prefetch</code>、multibuffer 和 slack window。</td></tr>
+        <tr><td>S1</td><td>本核 tile compute</td><td>GEMM、local map、local transpose / broadcast</td><td>只消费本核 L1 中已经可见的数据。</td></tr>
+        <tr><td>S2</td><td>L1 -> remote L1 / NoC collective</td><td>partial 消解、shard 供数、state merge</td><td>需要 movement、event、counter、slot 和 fallback。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>四个真实挑战</h2>
+    <section class="grid two">
+      <article class="card">
+        <h3>结合律决定拓扑自由度</h3>
+        <p class="muted">只有语义允许时，reduce 才能换 tree、ring、unordered arrival 或 runtime hook。</p>
+      </article>
+      <article class="card">
+        <h3>硬化 collective 要求规则地址</h3>
+        <p class="muted">NoC broadcast / multicast / allgather / reduce 需要 layout、payload、core group 和 topology 可验证。</p>
+      </article>
+      <article class="card">
+        <h3>前同步推出后并发</h3>
+        <p class="muted">事件、slot、counter、epoch 让数据到达即可被消费，而不是退化到全局 barrier。</p>
+      </article>
+      <article class="card">
+        <h3>DRAM 波动阻止 cycle 对齐编译</h3>
+        <p class="muted">prefetch、multibuffer 和 slack window 比固定 cycle 表更适合 local DRAM 波动。</p>
+      </article>
+    </section>
+
+    <h2>三层分工</h2>
+    <table>
+      <thead>
+        <tr><th>层级</th><th>职责</th><th>不能做什么</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Alg 算子算法语义层</td><td>定义 shape、placement intent、stream axis、<code>reduction_state</code></td><td>不手写 NoC 指令、slot、counter、DMA</td></tr>
+        <tr><td>DDF 分布式数据流层</td><td>实例化 movement、collective、event、redistribute、state merge</td><td>不从 opaque softmax / attention 自动发明算法</td></tr>
+        <tr><td>HW 硬件映射层</td><td>lowering 到 tile compute、prefetch、NoC collective、write_notify fallback</td><td>不改变 Alg 数学语义</td></tr>
+      </tbody>
+    </table>
+
+    <h2>Verifier 与 Cost Model 的边界</h2>
+    <section class="grid two">
+      <article class="card green">
+        <h3>Verifier 负责合法性</h3>
+        <ul class="muted">
+          <li>检查 memory space、placement closure、partial reduce 和 no full-axis materialization。</li>
+          <li>检查 <code>reduction_state</code> 是否完整定义，并与 semantic tier / topology 匹配。</li>
+          <li>检查 event counter、slot lifecycle、epoch、ring round 和 prefetch buffer safety。</li>
+          <li>检查 <code>CollectiveDescriptor</code> 与 <code>MovementPlan</code> 是否足以生成合法 dataflow。</li>
+        </ul>
+      </article>
+      <article class="card blue">
+        <h3>Cost model 负责选择</h3>
+        <ul class="muted">
+          <li>在 verifier 允许的策略空间内选择 placement、tile、buffer depth 和 prefetch distance。</li>
+          <li>在 HW collective、pack/unpack、regular body + tail 和 <code>write_notify</code> fallback 间取舍。</li>
+          <li>判断 S0 / S1 / S2 overlap，而不是靠固定 cycle 表承诺精确时序。</li>
+          <li>不能绕过 verifier，也不能改变 Alg 层数学语义。</li>
+        </ul>
+      </article>
+    </section>
+
+    <h2>代表场景</h2>
+    <table>
+      <thead>
+        <tr><th>场景</th><th>放不下什么</th><th>证明的语言要求</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>FFN</td><td>权重</td><td>placement 会推出 <code>cc.reduce</code>、<code>cc.allgather</code> 或 shard-aware consumer。</td></tr>
+        <tr><td>FlashAttention</td><td><code>QK^T</code> 中间值</td><td><code>reduction_state</code> 让 full-axis op 在线化。</td></tr>
+        <tr><td>KV shard / Ring</td><td>输入或 KV cache</td><td>movement 与 state merge 是不同维度，event-driven pipeline 必须显式。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>一期范围与后续扩展</h2>
+    <section class="grid two">
+      <article class="card">
+        <h3>一期应覆盖</h3>
+        <p class="muted">placement、movement、<code>reduction_state</code>、event-driven pipeline、elastic prefetch、collective lowerability、verifier 与 cost model 的基础边界。</p>
+      </article>
+      <article class="card">
+        <h3>后续再扩展</h3>
+        <p class="muted">MoE dynamic dispatch、sampling / scan、mesh-aware scheduling、完整硬件 collective 指令集、跨片部署 layout 和更细 DRAM realism。</p>
+      </article>
+    </section>
+
+    <p class="footer">对应源文档：<a href="wse_operator_language_requirements.md">wse_operator_language_requirements.md</a></p>
+  </main>
+</body>
+</html>

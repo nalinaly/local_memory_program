@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WSE 附录与开放问题 | 概要</title>
+  <style>
+    :root {
+      --bg: #f7f8f3;
+      --panel: #ffffff;
+      --ink: #1f2933;
+      --muted: #637083;
+      --line: #d9ded6;
+      --teal: #147d73;
+      --blue: #2f5f9e;
+      --amber: #a66612;
+      --rose: #a33f54;
+      --green: #3f7d4f;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; line-height: 1.55; }
+    a { color: inherit; }
+    .nav { position: sticky; top: 0; z-index: 10; display: flex; gap: 8px; align-items: center; padding: 10px 18px; background: rgba(247, 248, 243, 0.96); border-bottom: 1px solid var(--line); overflow-x: auto; }
+    .nav a { flex: 0 0 auto; padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; text-decoration: none; font-size: 13px; color: var(--muted); }
+    .nav a.active { border-color: var(--rose); color: var(--rose); font-weight: 700; }
+    main { width: min(1180px, calc(100% - 32px)); margin: 0 auto; padding: 26px 0 48px; }
+    .hero, .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+    .hero { padding: 28px; }
+    .eyebrow { margin: 0 0 8px; color: var(--rose); font-weight: 800; font-size: 13px; }
+    h1 { margin: 0; font-size: clamp(30px, 5vw, 56px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
+    h2 { margin: 32px 0 14px; font-size: 24px; letter-spacing: 0; }
+    h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: 0; }
+    p { margin: 0; }
+    .lead { max-width: 900px; margin-top: 16px; color: var(--muted); font-size: 17px; }
+    .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .grid.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .card { padding: 18px; }
+    .card.teal { border-top: 4px solid var(--teal); }
+    .card.blue { border-top: 4px solid var(--blue); }
+    .card.amber { border-top: 4px solid var(--amber); }
+    .card.rose { border-top: 4px solid var(--rose); }
+    .card.green { border-top: 4px solid var(--green); }
+    .muted { color: var(--muted); }
+    ul { margin: 10px 0 0; padding-left: 18px; }
+    li { margin: 5px 0; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+    th, td { padding: 12px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-size: 13px; background: #fbfcf8; }
+    tr:last-child td { border-bottom: 0; }
+    code { padding: 1px 5px; border-radius: 6px; background: #eef2ea; color: #263238; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
+    .footer { margin-top: 34px; color: var(--muted); font-size: 13px; }
+    @media (max-width: 920px) {
+      main { width: min(100% - 20px, 1180px); }
+      .hero { padding: 20px; }
+      .grid, .grid.two { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <nav class="nav" aria-label="WSE docs overview navigation">
+    <a href="wse_operator_language_requirements.html">语言诉求</a>
+    <a href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
+    <a href="wse_operator_examples.html">示例 Casebook</a>
+    <a class="active" href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
+    <a href="wse_appendix_and_open_issues.md">源 Markdown</a>
+  </nav>
+
+  <main>
+    <section class="hero">
+      <p class="eyebrow">Appendix 概要</p>
+      <h1>把形式化边界、架构对照和后续问题集中到附录</h1>
+      <p class="lead">附录不承担主线入口，而是补充 reduction_state 为什么成立、WSE 与 CUDA / Ascend C / Groq / Cerebras / Voxel 的差异，以及后续设计需要继续确认的边界。</p>
+    </section>
+
+    <h2>reduction_state 形式化补充</h2>
+    <section class="grid">
+      <article class="card teal">
+        <h3>online reduction monoid</h3>
+        <p class="muted">state 必须恒定大小，<code>update</code> 消费 stream tile，<code>merge</code> 合并 partial state，<code>finalize</code> 只在结束时输出结果。</p>
+      </article>
+      <article class="card blue">
+        <h3><code>@attn_online_state</code></h3>
+        <p class="muted">满配态为 <code>(m,l,acc)</code>，merge 需要 max 对齐并 rescale sum / accumulator。</p>
+      </article>
+      <article class="card amber">
+        <h3>语义档位</h3>
+        <p class="muted"><code>strict_ordered</code>、<code>pairwise_tree</code>、<code>associative_reorderable</code>、<code>commutative_unordered</code> 决定 topology 自由度。</p>
+      </article>
+    </section>
+
+    <h2>形式化边界为什么重要</h2>
+    <table>
+      <thead>
+        <tr><th>边界</th><th>保留原因</th><th>越界风险</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>state 恒定大小</td><td>允许 capacity streaming，避免完整归约轴 materialization。</td><td>state 随轴长度增长会退化为隐藏 workspace。</td></tr>
+        <tr><td><code>merge</code> 与 semantic tier 匹配</td><td>决定 reduce tree、ring、unordered arrival 是否合法。</td><td>把非结合或顺序敏感 merge 错误 lower 到 unordered topology。</td></tr>
+        <tr><td><code>finalize</code> 只在末端执行</td><td>保持 partial state 可以继续合并。</td><td>过早 normalize / finalize 会破坏后续 merge 语义。</td></tr>
+        <tr><td>Alg state 不含硬件字段</td><td>让数学语义定义与 DDF/HW 实现分离。</td><td>把 core id、slot、counter 污染到 Alg 层。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>架构对照</h2>
+    <table>
+      <thead>
+        <tr><th>架构 / 模型</th><th>关键假设</th><th>对 WSE 文档的意义</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>CUDA / GPU</td><td>有 HBM / global memory 作为跨阶段落点</td><td>WSE 不能把 partial、workspace 和 layout transform 隐式交给 global memory。</td></tr>
+        <tr><td>Ascend C</td><td>GM -> L1 / UB / LocalTensor -> compute -> GM</td><td>copy/compute pipeline 经验有参考价值，但不能覆盖跨核 NoC movement。</td></tr>
+        <tr><td>Groq</td><td>纯 SRAM、强静态数据流</td><td>WSE 需要面对 local DRAM 波动，不能只依赖 cycle-exact 编排。</td></tr>
+        <tr><td>Cerebras</td><td>宏观相近，但公开抽象不同</td><td>本文只借鉴 wafer-scale 编程压力，不假设具体硬件一致。</td></tr>
+        <tr><td>Voxel</td><td>远端 DRAM 可达时 mapping 是一阶杠杆</td><td>若 WSE local DRAM 严格私有，movement 与 reduction_state 成为主要杠杆。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>CUDA / Ascend C 与 WSE 的关键差异</h2>
+    <section class="grid two">
+      <article class="card">
+        <h3>全局 layout transform</h3>
+        <p class="muted">CUDA / Ascend C 中，transpose、reshape、broadcast 可通过 GM / global memory 中转。WSE 上若 transform 改变 owner core，必须显式进入 movement IR，不能隐藏在普通 shape op 后面。</p>
+      </article>
+      <article class="card">
+        <h3>地址不规则的意义</h3>
+        <p class="muted">在 CUDA / Ascend C 中不规则地址多是访存效率问题；在 WSE 中，它还可能导致 NoC collective 不可映射，需要 pack/unpack、body + tail split 或 notify fallback。</p>
+      </article>
+    </section>
+
+    <h2>Roadmap 方向</h2>
+    <section class="grid two">
+      <article class="card green">
+        <h3>Prefill / Ring</h3>
+        <p class="muted">prefill 需要明确 ring 是 WSE 自做方案；ring verifier 要按 rounds、slot、epoch 和双缓冲检查。</p>
+      </article>
+      <article class="card amber">
+        <h3>MoE / Dynamic dispatch</h3>
+        <p class="muted">top-k routing、resident lookup、条件 prefetch 和 on-arrive 消费属于正交控制流扩展。</p>
+      </article>
+      <article class="card blue">
+        <h3>Sampling / Scan</h3>
+        <p class="muted">top-p、prefix count、capacity routing 更接近 scan / carry-and-emit，不应塞进当前 finalize 单结果签名。</p>
+      </article>
+      <article class="card rose">
+        <h3>DRAM realism</h3>
+        <p class="muted">需要继续建模 batch_memory -> local_dram -> L1 两级 S0，以及部署 layout 与多片 scale-out。</p>
+      </article>
+    </section>
+
+    <h2>Open Issues 摘要</h2>
+    <table>
+      <thead>
+        <tr><th>问题</th><th>需要补的工作</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>collective lowerability</td><td>明确最小合法 <code>CollectiveDescriptor</code>、irregular pattern、body + tail split、policy 默认值。</td></tr>
+        <tr><td>硬件 collective 指令集</td><td>最终指令集合确定后，回填 descriptor 最小字段集和 legality 规则。</td></tr>
+        <tr><td>mesh-aware tree</td><td>将 tree / ring / allgather 拓扑选择纳入 cost model。</td></tr>
+        <tr><td>source-tagged allgather</td><td>建立 source id、segment id、epoch 与 consumer drain order 规则。</td></tr>
+        <tr><td>quantization 位宽</td><td>把 sub-byte 权重、packed layout、dequant fusion 放入 cost model。</td></tr>
+      </tbody>
+    </table>
+
+    <h2>设计讨论时的使用方式</h2>
+    <section class="grid">
+      <article class="card">
+        <h3>先看主线</h3>
+        <p class="muted">当讨论某个新算子时，先判断它触发的是 owner mismatch、capacity streaming、partial merge、还是 lowerability 问题。</p>
+      </article>
+      <article class="card">
+        <h3>再查规则</h3>
+        <p class="muted">用 IR 文档确认 descriptor、MovementPlan、event、verifier 和 cost model 是否已有表达。</p>
+      </article>
+      <article class="card">
+        <h3>最后落到 open issues</h3>
+        <p class="muted">如果问题依赖硬件 collective 指令集、dynamic dispatch、scan 或多片部署，就应明确标成后续扩展边界。</p>
+      </article>
+    </section>
+
+    <p class="footer">对应源文档：<a href="wse_appendix_and_open_issues.md">wse_appendix_and_open_issues.md</a></p>
+  </main>
+</body>
+</html>
