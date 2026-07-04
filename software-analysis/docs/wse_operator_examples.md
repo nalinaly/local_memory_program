@@ -49,7 +49,7 @@ verifier 命中规则：
 
 HW lowering：`ddf.k.matmul` lowering 为 tile GEMM；`cc.reduce @sum` 可 lowering 到 `hw.noc.reduce(op=sum)`、固定树或 notify fallback。
 
-对应 IR 规则：placement closure、`partial` 解析、`cc.reduce` lowering contract、L1 residency。
+对应 IR 规则：placement closure、`partial` 解析、`cc.reduce` lowering requirements、L1 residency。
 
 ### Case 2.2：matmul split-n 产生 `shard<n>` 而非 partial
 
@@ -302,7 +302,7 @@ HW lowering：
 
 Spec 数学规格 / 目标语义：多个 producer 的片段到达后，receiver 按 source-tagged stream 做本地 fold。
 
-Alg 算子算法语义：consumer 声明可流式 fold，并给出被调用的 `reduction_state` 或 local combine contract。
+Alg 算子算法语义：consumer 声明可流式 fold，并给出被调用的 `reduction_state` 或 local combine 语义定义。
 
 DDF IR：
 
@@ -514,11 +514,13 @@ HW lowering：regular body 走 `hw.noc.allgather`；irregular tail 走 `write_no
 
 ## 3. 综合算子示例
 
+本节不重新定义基础规则，只展示 FFN / FlashAttention / KV shard 如何组合前文 case。
+
 ### Case 3.1：FFN 权重过大
 
 Spec 数学规格 / 目标语义：FFN / MoE expert projection 的目标是若干 matmul、activation 和 down projection 组合。
 
-Alg 算子算法语义：decode 纯权重路径中，单 token 激活小，主要容量压力来自权重。Alg 层需要展开的是 FFN 的逻辑数据流和 placement intent，而不是通信脚本：
+Alg 算子算法语义：decode 纯权重路径中，单 token 激活小，主要容量压力来自权重。Alg 层只展开 FFN 逻辑数据流和 placement intent，不写通信脚本：
 
 ```text
 u = x @ W_up
@@ -527,15 +529,9 @@ h = swiglu(u, g)
 y = h @ W_down
 ```
 
-本 Case 采用如下 Alg intent：
+本 Case 采用：`x` 保持 `repl@l1`；`W_up / W_gate` 沿 intermediate 输出轴 split-n，产生最终 shard；`swiglu` 是 owner-preserving local map；`W_down` 沿 intermediate 收缩轴 split-k，输出 `partial<inter,sum>`。`sum` 是退化 `reduction_state`，`merge(a,b)=a+b`，`finalize=identity`。
 
-- `x` 是单 token / 小 batch 激活，保持 `repl@l1`，作为多个本地 matmul 的输入。
-- `W_up` / `W_gate` 沿 intermediate 输出轴切分，产生 `u_shard`、`g_shard` 和 `h_shard`。这一步是 split-n，输出是最终 shard，不是 partial。
-- `swiglu` 是 owner-preserving local map，消费同 owner 的 `u_shard` / `g_shard`，产生同 placement 的 `h_shard`。
-- `W_down` 选择沿 intermediate 收缩轴切分，让每核消费本地 `h_shard` 和本地 `W_down` tile，输出 `partial<inter,sum>`。
-- `sum` 是 Alg 层声明的退化 `reduction_state`：`merge(a,b)=a+b`，`finalize=identity`。
-
-Alg 层到此只说明 tensor 逻辑、placement intent、local map 和 `partial` / `sum` 合同；它不手写 `cc.reduce`、NoC group、slot、counter 或 prefetch。若选择另一种 down projection placement，例如沿 hidden 输出轴 split-n，则 Alg 层会暴露 consumer 对完整 intermediate 的需求，DDF 再决定是否派生 `cc.allgather` 或改写为 shard-aware consumer。
+若 down projection 改为沿 hidden 输出轴 split-n，Alg 层只暴露 consumer 对完整 intermediate 的需求，DDF 再决定派生 `cc.allgather` 或改写为 shard-aware consumer。
 
 输入 dtensor / placement：
 
@@ -582,7 +578,7 @@ O = softmax(QK^T)V
 
 该公式只说明 reference semantics，不是 Alg primitive，也不是 DDF op。
 
-Alg 算子算法语义：Alg 层不把 FlashAttention 表达为 opaque `attention` op，而是把它拆成 stream axis、local tile map 和显式 `reduction_state` 合同：
+Alg 算子算法语义：Alg 层不把 FlashAttention 表达为 opaque `attention` op，而是把它拆成 stream axis、local tile map 和显式 `reduction_state` 语义定义：
 
 - 归约 / streaming 轴是 KV / `Sk`，完整 `QK^T` 不 materialize。
 - `Q` 在本核可见；`K_tile` / `V_tile` 沿 `Sk` 逐块进入 update。
@@ -670,34 +666,32 @@ DDF IR，KV cross-core shard：
 verifier 命中规则：
 
 - 不允许 materialize 完整 `QK^T`。
-- `@attn_online_state` 必须是 Alg 层已定义合同，state 大小恒定。
+- `@attn_online_state` 必须是 Alg 层已定义语义，state 大小恒定。
 - `ddf.reduce.update` / `ddf.cc.reduce` 只能实例化该 state。
 - `cc.reduce {state=@attn_online_state}` 不默认 lowering 到 `hw.noc.reduce(op=sum)`。
 
 HW lowering：本核部分是 tile matmul、rowmax / exp / rowsum、acc rescale、local DRAM prefetch；跨核 state merge 需要 programmable merge node、runtime hook，或 `write_notify + local merge` fallback。
 
-对应 IR 规则：Spec/Alg/DDF/HW 分层、`reduction_state` Alg 合同、capacity streaming、cross-core merge、user-defined merge lowering 边界。
+对应 IR 规则：Spec/Alg/DDF/HW 分层、`reduction_state` Alg 语义定义、capacity streaming、cross-core merge、user-defined merge lowering 边界。
 
 ### Case 3.3：KV shard / Ring movement
 
 Spec 数学规格 / 目标语义：每个 query 看到完整 KV 逻辑序列，输出等价于 Spec reference semantics。
 
-Alg 算子算法语义：KV shard / ring 的 Alg 层展开要把“谁拥有哪段逻辑序列”和“输出由谁负责”说清楚，但仍不指定 NoC 拓扑。
+Alg 算子算法语义：KV shard / ring 的 Alg 层只说明“谁拥有哪段逻辑序列”和“输出由谁负责”，不指定 NoC 拓扑。
 
 decode 形态：
 
-- `Q` 是当前 token query，通常以 `repl@l1` 被每个 KV shard owner 使用。
-- `K/V cache` 沿 seqlen / `S` 切分，每个 core 只拥有一段 `S_local`。
-- 每个 core 对自己的 `S_local` 执行 `@attn_online_state.update`，得到一个覆盖本地 KV 段的 state。
-- 这些 per-core state 是同一个逻辑 softmax 归约轴上的 partial state，必须按 `@attn_online_state.merge` 合并后才能 `finalize`。
-- Alg 层声明 merge 的 semantic tier，例如 `pairwise_tree`；具体 tree、ring 或 fallback notify tree 属于 DDF/HW。
+- `Q` 通常以 `repl@l1` 被每个 KV shard owner 使用。
+- `K/V cache` 沿 seqlen / `S` 切分，每个 core 对本地 `S_local` 执行 `@attn_online_state.update`。
+- per-core state 属于同一个逻辑 softmax 归约轴，必须按 `@attn_online_state.merge` 合并后才能 `finalize`。
+- Alg 层声明 semantic tier，例如 `pairwise_tree`；tree / ring / notify tree 属于 DDF/HW。
 
 prefill / ring 形态：
 
-- `Q` 和 `K/V` 都可沿 seqlen shard；每个 core 负责自己 `Q_local` 对应的输出 rows。
-- 对某个 `Q_local` 来说，语义上仍要 fold 全部 KV 段；Alg 层只表达“对所有 KV segments 做同一个 `@attn_online_state.update` fold”。
-- KV 段以什么顺序、经哪条邻接关系到达，是 DDF `ddf.ring` / event pipeline 的事。
-- ring 是 movement topology，不是新的 `reduction_state`；每轮到达的 payload 只触发本核 state update。
+- `Q` 和 `K/V` 都可沿 seqlen shard，每个 core 负责 `Q_local` 的输出 rows。
+- 对每个 `Q_local`，Alg 层只表达“对所有 KV segments 做同一个 `@attn_online_state.update` fold”。
+- KV 段的到达顺序、邻接关系和 event pipeline 由 DDF `ddf.ring` 描述；ring 是 movement topology，不是新的 `reduction_state`。
 
 输入 dtensor / placement：
 

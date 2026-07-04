@@ -2,7 +2,7 @@
 
 ## 定位
 
-本文合并 DDF 层 IR 规范与 HW 层 IR 映射，承接主文档中的 placement、partial、movement、collective、event-driven pipeline、elastic prefetch、verifier 和 lowering contract。
+本文合并 DDF 层 IR 规范与 HW 层 IR 映射，承接主文档中的 placement、partial、movement、collective、event-driven pipeline、elastic prefetch、verifier 和 lowering requirements。
 
 本文不承担 WSE 架构总论、DeepSeek 映射、长篇示例证明或架构长对照；这些内容分别放在主文档、示例文档和附录文档中。
 
@@ -28,9 +28,9 @@ ddf 的性能背景是三条流水：
 | S1 | `k.*` / `reduce.update` / `reduce.merge` | 本核 tile compute |
 | S2 | `cc.*` / `write_notify` / `on_arrive` | NoC movement / collective |
 
-ddf 不把跨核通信退化成普通 load/store。`cc.allgather`、`cc.reduce`、`cc.broadcast`、`cc.multicast` 等 op 是 DDF 层语义一等公民，并通过 lowering contract 映射到 HW 层硬件 collective、collective DMA、runtime ABI hook 或 fallback `write_notify`。
+ddf 不把跨核通信退化成普通 load/store。`cc.allgather`、`cc.reduce`、`cc.broadcast`、`cc.multicast` 等 op 是 DDF 层语义一等公民，并通过 lowering requirements 映射到 HW 层硬件 collective、collective DMA、runtime ABI hook 或 fallback `write_notify`。
 
-### 1.1 Layering Contract：Spec / Alg / DDF / HW
+### 1.1 Layering Overview：Spec / Alg / DDF / HW
 
 本文将 WSE 算子表达区分为四个概念层次：
 
@@ -38,12 +38,12 @@ ddf 不把跨核通信退化成普通 load/store。`cc.allgather`、`cc.reduce`�
 |---|---|---|---|
 | Spec 数学规格层 | reference semantics，只说明目标结果 | `O = softmax(QK^T)V`、`LayerNorm(x)` 这类数学目标 | 可执行 IR、placement、NoC、slot、DMA |
 | Alg 算子算法语义层 | 算子作者表达算法结构和分布式张量意图 | tensor shape、placement intent、stream axis、tile map、`reduction_state` 的 `fields/init/update/merge/finalize/semantic_tier` | NoC collective、core id、remote L1、slot、counter、epoch、`on_arrive`、DMA、prefetch、硬件 intrinsic |
-| DDF distributed dataflow IR | 根据 Alg placement 与 `reduction_state` 合同生成核内 / 核间 dataflow | local stream、local update、cross-core merge、`cc.reduce/allgather/broadcast/multicast/alltoall/permute`、`ddf.redistribute`、event / slot / counter / epoch | 从 opaque high-level op 自动发明 reduction algorithm |
+| DDF distributed dataflow IR | 根据 Alg placement 与 `reduction_state` 语义定义生成核内 / 核间 dataflow | local stream、local update、cross-core merge、`cc.reduce/allgather/broadcast/multicast/alltoall/permute`、`ddf.redistribute`、event / slot / counter / epoch | 从 opaque high-level op 自动发明 reduction algorithm |
 | HW 层 IR | 将 DDF dataflow lowering 到硬件动作 | local tile compute、local transpose / broadcast、local DRAM load、prefetch、DMA、`hw.noc.*`、`write_notify`、`wait_counter`、programmable merge、runtime hook | 重新决定 `partial` 如何解析或把 movement 隐式改写为普通 load/store |
 
 `softmax`、`attention`、`flash_attention`、`layernorm`、`rmsnorm` 可以作为 Spec 数学规格、库模板名称或注释出现，但不作为 Alg 层 DSL primitive，也不作为 DDF IR opaque op。进入 DDF 层前，它们必须展开为 map、stream、`reduction_state`、placement 和 movement 可见结构。
 
-一句话口径：`reduction_state` 的数学合同属于 Alg 算子算法语义层；DDF distributed dataflow IR 根据 placement、semantic tier 和 consumer demand，将该合同实例化为 local stream update、cross-core merge、collective movement 和 event-driven pipeline；HW 层 IR 再用具体硬件指令实现 DDF 层的 compute、communication 和 synchronization。
+一句话口径：`reduction_state` 的数学语义定义属于 Alg 算子算法语义层；DDF distributed dataflow IR 根据 placement、semantic tier 和 consumer demand，将该语义定义实例化为 local stream update、cross-core merge、collective movement 和 event-driven pipeline；HW 层 IR 再用具体硬件指令实现 DDF 层的 compute、communication 和 synchronization。
 
 ## 2. Memory Space
 
@@ -218,7 +218,7 @@ Tensor broadcast 与 NoC broadcast 是两个不同概念：
 
 ## 5. reduction_state Declaration
 
-`reduction_state` 是 Alg 算子算法语义层的数学合同。任何必须看完整轴才能出结果、但不能 materialize 完整轴的算子，都必须在 Alg 层把在线归约合同显式定义出来；DDF 层只能实例化该合同，不能从 opaque `softmax` / `attention` 公式中自动发明它。
+`reduction_state` 是 Alg 算子算法语义层的数学语义定义。任何必须看完整轴才能出结果、但不能 materialize 完整轴的算子，都必须在 Alg 层把在线归约语义显式定义出来；DDF 层只能实例化该语义定义，不能从 opaque `softmax` / `attention` 公式中自动发明它。
 
 ### 5.1 Alg schema
 
@@ -250,7 +250,7 @@ ddf.reduction_state @name {
 }
 ```
 
-这个 schema 表达 Alg 数学合同，不包含 core id、remote L1、slot、counter、epoch、NoC、DMA 或 prefetch。
+这个 schema 表达 Alg 数学语义定义，不包含 core id、remote L1、slot、counter、epoch、NoC、DMA 或 prefetch。
 
 四个 operation 的职责：
 
@@ -331,7 +331,7 @@ finalize(state):
 %out = ddf.reduce.finalize @attn_online_state %state1
 ```
 
-跨核 KV shard 先产生每核局部 state，再用 Alg 层的 `merge` 合同做 cross-core state merge：
+跨核 KV shard 先产生每核局部 state，再用 Alg 层的 `merge` 语义定义做 cross-core state merge：
 
 ```mlir
 %merged = ddf.cc.reduce %state_partial
@@ -340,7 +340,7 @@ finalize(state):
             semantic_tier = pairwise_tree }
 ```
 
-这里的 `ddf.reduce.update @attn_online_state` 和 `ddf.cc.reduce {state=@attn_online_state}` 都是对 Alg 层已定义合同的实例化调用，不是高层 attention / softmax op。
+这里的 `ddf.reduce.update @attn_online_state` 和 `ddf.cc.reduce {state=@attn_online_state}` 都是对 Alg 层已定义语义的实例化调用，不是高层 attention / softmax op。
 
 ## 6. Movement Ops
 
@@ -491,7 +491,7 @@ ddf.on_arrive %stream as (%src, %segment, %payload) {
 规范：
 
 - 可用于 source-tagged allgather、ring 和 consume-as-arrived fold。
-- consumer 必须声明可流式 fold 的 contract。
+- consumer 必须声明可流式 fold 的语义与到达顺序要求。
 - 如果需要 bitwise 复现，可要求固定 drain order 或固定 tree。
 
 ### 7.2 `wait_counter`
@@ -574,61 +574,65 @@ buffer depth absorbs jitter
 
 prefetch 的目标是平滑 DRAM 波动、增加 overlap slack，而不是把整层编成 cycle-exact 脚本。
 
-## 9. Collective Lowerability Contract
+## 9. Collective Lowerability Constraints
 
-DDF 层的 `cc.allgather / cc.broadcast / cc.multicast / cc.reduce / cc.alltoall / cc.permute / ddf.redistribute` 不能只表达抽象通信语义，还必须携带或可推导出足够的 layout、tiling、core group、src/dst slice pattern、payload、alignment、semantic tier、topology、lowering_policy 和 fallback_policy，使 HW lowering 能判断该通信是否可映射到硬化 NoC collective。
+DDF 不是一组通信 API 名称，而是把 Alg 层的分布式语义转化为可验证、可映射、可选择 fallback 的数据流描述。DDF 层的 `cc.allgather / cc.broadcast / cc.multicast / cc.reduce / cc.alltoall / cc.permute / ddf.redistribute` 不能只表达抽象通信语义，还必须携带或可推导出足够的 layout、tiling、core group、src/dst slice pattern、payload、alignment、semantic tier、topology、lowering_policy 和 fallback_policy，使 HW lowering 能判断该通信是否可映射到硬化 NoC collective。
 
 HW 层不是被动接受 DDF op。硬化 collective 对规则地址、规则 payload、规则 core group 和固定 topology 的要求，会反向约束 DDF 层的 placement、tiling、layout 和 movement plan。DDF verifier 必须在进入 HW lowering 前检查这些 lowerability 条件；若不满足，应选择 pack/unpack、regular body + irregular tail split、`write_notify` fallback，或要求上层改变 placement / layout。
 
-一句话口径：HW collective 的地址规律要求，会把 DDF 从“抽象通信 IR”提升为“带 layout / tiling / address-pattern 合同的 distributed dataflow IR”。这不会把 DDF 降成硬件寄存器级 IR；DDF 不暴露 NoC 指令 encoding、DMA channel 或寄存器细节，只提供 HW collective lowering 所需的结构化通信描述。
+一句话口径：HW collective 的地址规律要求，会把 DDF 从“抽象通信 IR”提升为“带 layout / tiling / address-pattern 描述的 distributed dataflow IR”。这不会把 DDF 降成硬件寄存器级 IR；DDF 不暴露 NoC 指令 encoding、DMA channel 或寄存器细节，只提供 HW collective lowering 所需的结构化通信描述。
 
 ### 9.1 `CollectiveDescriptor`
 
-`CollectiveDescriptor` 是 DDF collective 到 HW lowering 的结构化合同：
+`CollectiveDescriptor` 是集合通信描述符，用于描述 DDF collective 到 HW lowering 所需的结构化信息。
 
 ```text
 CollectiveDescriptor {
+  // 必需字段：判断 collective 基本语义和可验证性
   op: allgather | broadcast | multicast | reduce | alltoall | permute
   group: CoreGroup
-  core_order: CoreOrder
   src_owner: OwnerMapping
   dst_owner: OwnerMapping
   src_slice_pattern: PerCoreSlicePattern
   dst_slice_pattern: PerCoreSlicePattern
   shard_scheme: block | cyclic | blocked_cyclic | irregular
   tile_shape: Shape
+  payload_bytes: integer or symbolic
+  semantic_tier: strict_ordered | pairwise_tree | associative_reorderable | commutative_unordered
+  lowering_policy: require_hw_collective | prefer_hw_collective | allow_fallback | force_notify
+  fallback_policy: pack_unpack | regular_body_tail | write_notify | scalar_tiles | reject
+
+  // lowering 扩展字段：帮助 HW 层选择具体 collective、pack/unpack、tail split 或 fallback
+  core_order: CoreOrder
   src_layout: Layout
   dst_layout: Layout
   src_stride: Stride
   dst_stride: Stride
-  payload_bytes: integer or symbolic
   alignment: bytes
   padding: none | padded | tail_split
-  semantic_tier: strict_ordered | pairwise_tree | associative_reorderable | commutative_unordered
   topology: tree | ring | row | column | mesh | two_level | implementation_chosen
-  lowering_policy: require_hw_collective | prefer_hw_collective | allow_fallback | force_notify
-  fallback_policy: pack_unpack | regular_body_tail | write_notify | scalar_tiles | reject
 }
 ```
 
 字段含义：
 
-| 字段组 | 作用 |
-|---|---|
-| `group / core_order / topology` | 描述参与 core group、顺序和候选 collective topology |
-| `src_owner / dst_owner` | 描述 movement 前后的 owner mapping |
-| `src_slice_pattern / dst_slice_pattern` | 描述每个 core 的发送 / 接收 slice 规律 |
-| `shard_scheme / tile_shape` | 描述 DDF tiling 和 shard 粒度 |
-| `src_layout / dst_layout / stride / alignment` | 描述 HW collective 判断规则地址所需的 layout 合同 |
-| `payload_bytes / padding` | 描述 payload 是否 uniform、是否 padded 或 tail split |
-| `semantic_tier` | 描述 reduce / merge 是否允许换树、乱序或 unordered 到达 |
-| `lowering_policy / fallback_policy` | 描述必须硬化、优先硬化、允许 fallback 或强制 notify，以及 fallback 形态 |
+| 字段组 | 字段 | 作用 |
+|---|---|---|
+| 必需字段 | `op / group` | 描述 collective 类型和参与 core group |
+| 必需字段 | `src_owner / dst_owner` | 描述 movement 前后的 owner mapping |
+| 必需字段 | `src_slice_pattern / dst_slice_pattern` | 描述每个 core 的发送 / 接收 slice 规律 |
+| 必需字段 | `shard_scheme / tile_shape` | 描述 DDF tiling 和 shard 粒度 |
+| 必需字段 | `payload_bytes / semantic_tier` | 描述 payload 规模和 reduce / merge 的数值语义档位 |
+| 必需字段 | `lowering_policy / fallback_policy` | 描述必须硬化、优先硬化、允许 fallback 或强制 notify，以及 fallback 形态 |
+| lowering 扩展字段 | `core_order / topology` | 帮助 HW 层选择 tree、ring、row、column、mesh 或 two-level 实现 |
+| lowering 扩展字段 | `src_layout / dst_layout / stride / alignment` | 描述 HW collective 判断规则地址所需的 layout 信息 |
+| lowering 扩展字段 | `padding` | 描述 payload 是否 padded 或 tail split |
 
-DDF 中的 `cc.*` op 可以直接携带 descriptor，也可以由 placement、layout、tiling、consumer demand 和 `reduction_state` 合同推导 descriptor。无论来源如何，进入 HW lowering 前必须能形成完整 descriptor。
+必需字段用于判断 collective 的基本语义和可验证性；lowering 扩展字段用于 HW 层选择具体 NoC collective、pack/unpack、tail split 或 fallback。DDF 中的 `cc.*` op 可以直接携带 descriptor，也可以由 placement、layout、tiling、consumer demand 和 `reduction_state` 语义定义推导 descriptor。无论来源如何，进入 HW lowering 前必须能形成完整 descriptor。
 
 ### 9.2 `MovementPlan`
 
-`MovementPlan` 描述 owner-changing transform 或 `ddf.redistribute` 的完整 movement plan：
+`MovementPlan` 是 owner-changing shape/layout transform 或 redistribute 的跨核数据移动计划，描述 owner mapping、per-core tile、pack/unpack、regular body、irregular tail 与 fallback 选择：
 
 ```text
 MovementPlan {
@@ -718,7 +722,7 @@ Verifier 只判断合法性和安全性，不做性能选择。
 1. **memory space 合法**：计算只读写本核 L1；`local_dram` 必须先进入 L1；`batch` 不作为内部 workspace。
 2. **placement closure**：`partial<axis, op>` 被 dense / repl consumer 消费前，必须经匹配的 `cc.reduce`、reduce-scatter 或合法 `reduction_state.merge` 路径解析；`shard<axis>` 若被需要 `repl` 的 consumer 消费，必须经 `cc.allgather`、broadcast / multicast 派生路径，或将 consumer 改写为 shard-aware。不得把 `partial` 仅通过 `cc.allgather` 当作最终 dense value 使用；`cc.allgather` 可以收集多个 partial 作为后续 reduce 的输入，但它本身不是 partial 的最终解析语义。
 3. **no full-axis materialization**：沿归约轴必须看完整轴的算子，必须经 online `reduction_state`，不得先 materialize 完整轴。
-4. **reduction_state legality**：Alg state 合同必须定义 `fields/init/update/merge/finalize/semantic_tier`；state 恒定大小；`merge` 的语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 可结合性。
+4. **reduction_state legality**：Alg state 语义定义必须包含 `fields/init/update/merge/finalize/semantic_tier`；state 恒定大小；`merge` 的语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 可结合性。
 5. **L1 residency**：标为 `l1` 的激活、中间值、reduction state 不能隐式 spill 到 `local_dram`。
 6. **counter 配平**：每个 `wait(counter,N)` 的 counter 恰由 N 个 producer 递增。
 7. **slot 生命周期**：slot depth 覆盖最大 outstanding；producer 不覆盖未消费 slot；consumer 不读未 ready slot。
@@ -780,7 +784,7 @@ hw.noc.wait %event
 
 当硬化 collective 的地址、layout、alignment、stride、packing 或 core group 约束无法满足时，lowering 必须回退到 `write_notify` / `on_arrive` 的点对点数据流，而不是伪装成硬件 collective。
 
-## 12. Lowering Contract to Hardware IR
+## 12. Lowering Requirements to Hardware IR
 
 ddf lowering 到 HW 层时遵守以下边界：
 
@@ -807,7 +811,7 @@ hw.noc.reduce %partial, %out, op=sum, group=%tree_group
 hw.noc.wait %event
 ```
 
-### 12.2 `cc.allgather` lowering contract
+### 12.2 `cc.allgather` lowering requirements
 
 ```text
 cc.allgather
@@ -818,7 +822,7 @@ cc.allgather
 
 硬化 allgather 需要规则地址；不满足时不能伪装成硬件 collective，必须 fallback。
 
-### 12.3 `cc.reduce` lowering contract
+### 12.3 `cc.reduce` lowering requirements
 
 ```text
 cc.reduce @sum
@@ -832,7 +836,7 @@ cc.reduce @attn_online_state
 
 `hw.noc.reduce(op=sum)` 这类硬化 reduce 更适合 `sum`、`max`、`min` 等硬件原生归约。对于 `@attn_online_state.merge` 这类带 running max、rescale 和多字段 state 的 user-defined merge，HW 层通常需要 programmable merge node、runtime hook，或 lowering 成 `write_notify + local merge` 的 reduce tree。除非硬件显式支持该 state merge，不应假设它可以直接 lowering 到普通 `hw.noc.reduce(op=sum)`。
 
-| DDF op | Alg semantic contract | HW possible lowering |
+| DDF op | Alg semantics | HW possible lowering |
 |---|---|---|
 | `cc.reduce @sum` | scalar / vector sum | `hw.noc.reduce(op=sum)` / fixed tree / notify fallback |
 | `cc.reduce @max` | scalar / vector max | `hw.noc.reduce(op=max)` / fixed tree / notify fallback |

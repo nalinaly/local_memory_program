@@ -14,6 +14,21 @@ WSE 算子语言的新要求，不是多几个内置 op，而是必须把 **plac
 
 原因是 WSE 没有 GPU / NPU 式 global memory 作为 kernel 之间的 workspace。partial、状态、KV / 权重流、跨核合并、NoC collective 和同步事件都不能再隐含在运行时或全局内存里，而必须在语言 / IR 中显式表达。
 
+本文的主线不是“给 WSE 增加一组通信 API”，而是：local memory 使跨核数据可见性不再由 global memory 隐式兜底，迫使算子语言显式表达 owner、placement、movement、partial/state merge 和 event pipeline；同时，硬化 NoC collective 又要求这些通信具备可验证的地址规律、payload 规律和 core group 规律。因此 WSE 算子语言必须同时包含 Alg 层语义定义、DDF 层分布式数据流描述和 HW 层可映射性约束。
+
+这条因果链可以概括为：
+
+```text
+local memory 私有化
+  -> owner 显式化
+  -> placement / shard / replica / partial 显式化
+  -> owner-changing 时 movement 显式化
+  -> partial/state 跨核合并时 reduction_state 显式化
+  -> movement 进入 DDF collective / event / pipeline
+  -> 硬化 NoC collective 要求 CollectiveDescriptor / MovementPlan
+  -> verifier / cost model 判断合法性与收益
+```
+
 更完整的公式是：
 
 ```text
@@ -28,6 +43,8 @@ WSE 算子语言 =
 ```
 
 `map + reduction_state` 仍然是表达算子语义的核心抽象，但它不是完整答案。WSE 真正新增的压力来自 local DRAM、L1、NoC、event/notify 和硬化 collective 必须共同编译。
+
+本文不是主张让算子作者手写通信脚本。Alg 层仍应表达算法语义、placement 意图和 `reduction_state` 数学语义；具体 allgather、broadcast、reduce、ring、slot、counter、fallback 由 DDF 层和编译器根据 placement、consumer demand 和 HW 可映射性约束推导。通信成为一等公民，不等于通信由用户手写。
 
 这些概念的职责如下：
 
@@ -139,7 +156,7 @@ partial 是否需要 `reduce` / merge，则由归约轴切分和 consumer 语义
 
 `reduction_state` 把 full-axis reduction 改写成在线、恒定状态的归约：
 
-`reduction_state` 的 `fields / init / update / merge / finalize` 是 Alg 算子算法语义层中的数学合同，不包含 NoC、core id、slot、counter、DMA 或 prefetch。DDF 层只实例化这个合同，不能从 opaque `softmax` / `attention` op 自动发明它。
+`reduction_state` 的 `fields / init / update / merge / finalize` 是 Alg 算子算法语义层中的数学语义定义，不包含 NoC、core id、slot、counter、DMA 或 prefetch。DDF 层只实例化这个语义定义，不能从 opaque `softmax` / `attention` op 自动发明它。
 
 ```text
 init() -> state
@@ -249,7 +266,7 @@ DDF 层 IR 中，通信 op 表达的是语义和依赖，而不是某个固定�
 
 例如 `cc.allgather` 在 DDF 层表示某个 sharded 激活需要按消费者需求重组或复制；它可以是 async 的，也可以被 lowering 成 bulk、tiled、ring 或 fallback p2p。
 
-DDF 层也不能只停留在抽象 collective 名称。由于 HW 层的 NoC collective 往往要求规则地址、规则 payload、规则 core group 和可支持 topology，DDF 层必须携带或可推导 layout、tiling、owner mapping、src/dst slice pattern、alignment、semantic tier、lowering_policy 和 fallback_policy。换言之，DDF 是可验证、可 lowering 的 distributed dataflow contract，而不是简单的通信 API 列表。
+DDF 层也不能只停留在抽象 collective 名称。由于 HW 层的 NoC collective 往往要求规则地址、规则 payload、规则 core group 和可支持 topology，DDF 层必须携带或可推导 layout、tiling、owner mapping、src/dst slice pattern、alignment、semantic tier、lowering_policy 和 fallback_policy。换言之，DDF 是可验证、可 lowering 的分布式数据流描述，而不是简单的通信 API 列表。
 
 ### 3.2 HW 层：硬件一等
 
@@ -346,7 +363,7 @@ Verifier 不能只检查 `merge` 是否存在，还要检查当前 lowering 是�
 - counter
 - epoch
 - source tag
-- consumer contract
+- consumer fold semantics
 
 这就是前同步。但如果数据到达后仍等待 barrier，通信延迟就无法被 compute 和 load_dram 掩盖。因此 WSE 还必须支持后并发：
 
@@ -395,9 +412,9 @@ WSE 的语言栈分三层。三层的边界不是“高层有通信、低层没�
 
 | 层级 | 负责什么 | 通信地位 |
 |---|---|---|
-| Alg 层 DSL | 表达算法语义、placement 意图，并定义或引用 `reduction_state` 的数学合同 | 用户不直接写底层 `send/wait`，但 placement 会触发通信 |
-| DDF 层 IR | 表达分布、partial、movement、collective、状态、事件依赖 | 通信是语义一等公民 |
-| HW 层 IR | 表达本核 tile compute、DMA、prefetch、NoC 指令、硬件 collective intrinsic | 通信是硬件一等公民 |
+| Alg 层 DSL | 算子语义定义：shape、placement intent、shard / replica / partial、`reduction_state`、semantic tier | 用户不直接写底层 `send/wait`，但 placement 会触发通信 |
+| DDF 层 IR | 分布式数据流描述：movement、collective、redistribute、event、slot、counter、CollectiveDescriptor、MovementPlan | 通信是语义一等公民 |
+| HW 层 IR | 可映射性约束与硬件映射：NoC collective 地址规律、payload、core group、alignment、DMA/prefetch、`write_notify` fallback | 通信是硬件一等公民 |
 
 ### 5.1 Alg 层 DSL：写算法语义，不写通信脚本
 
@@ -405,7 +422,7 @@ Alg 层面向算子作者。用户应表达：
 
 - tensor 算法结构；
 - 权重 placement 意图；
-- 定义或引用 `reduction_state` 的数学合同，包括 `fields / init / update / merge / finalize / semantic tier`；
+- 定义或引用 `reduction_state` 的数学语义定义，包括 `fields / init / update / merge / finalize / semantic tier`；
 - 可选 schedule hint，例如 tile、fusion 边界、collective 倾向或流水深度。
 
 用户不应手写底层 `send`、`wait`、`allgather` 或逐核程序。

@@ -13,7 +13,7 @@
 
 ## 1. `reduction_state` 形式化补充
 
-本节是形式化补充；主文档只使用其结论，不要求读者先读本节。`reduction_state` 的完整 schema、FlashAttention 的 `@attn_online_state` 合同和 verifier 规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。附录只保留它为什么成立、为什么能支撑 topology 选择，以及哪些边界不能越过。
+本节是形式化补充；主文档只使用其结论，不要求读者先读本节。`reduction_state` 的完整 schema、FlashAttention 的 `@attn_online_state` 语义定义和 verifier 规则见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。附录只保留它为什么成立、为什么能支撑 topology 选择，以及哪些边界不能越过。
 
 ### 1.1 online reduction monoid
 
@@ -53,7 +53,7 @@ finalize = identity
 
 FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。
 
-`@attn_online_state` 是满配态，state 为 `(m, l, acc)`：`m` 是 running max，`l` 是 running sum，`acc` 是未归一化的 weighted output accumulator。它的完整 `update / merge / finalize` 合同见 IR/硬件映射文档。附录只强调两点：
+`@attn_online_state` 是满配态，state 为 `(m, l, acc)`：`m` 是 running max，`l` 是 running sum，`acc` 是未归一化的 weighted output accumulator。它的完整 `update / merge / finalize` 语义定义见 IR/硬件映射文档。附录只强调两点：
 
 1. `merge` 必须对两个 state 的 `m` 做 max 对齐，并对 `l/acc` 做 rescale 后合并；
 2. `finalize = acc / l` 只能在全局 state 完成后做，不能提前塞进 `update` 或 `merge`，否则会用 partial 分母归一化并破坏可合并性。
@@ -149,7 +149,7 @@ WSE 的 local DRAM 是每核私有的，不构成核间共享 workspace。因此
 
 在 WSE 中，local DRAM 是每核私有的，不构成跨核共享 workspace。远端 core 不能直接随机读取本 core 的 local DRAM。跨核 movement 主要依赖 NoC collective、multicast、allgather、alltoall 或 `write_notify`。因此，地址不规则不仅是性能问题，还可能成为 NoC collective lowerability 问题。
 
-这也是 DDF 层必须显式携带 layout / tiling / address-pattern 合同的原因。后续需要进一步明确各类硬化 collective 对 src/dst layout、alignment、payload、core group 和 topology 的要求，并把这些要求反馈到 DDF verifier 与 cost model。
+这也是 DDF 层必须显式携带 layout / tiling / address-pattern 描述的原因。后续需要进一步明确各类硬化 collective 对 src/dst layout、alignment、payload、core group 和 topology 的要求，并把这些要求反馈到 DDF verifier 与 cost model。
 
 ### 2.6 Groq
 
@@ -237,7 +237,7 @@ Sampling、top-p、prefix count、capacity routing 的 `cumsum` 属于 scan / ca
 - reduce tree 边尽量映射到短路径；
 - ring 选择最近邻顺序；
 - allgather 根据 payload 和 regime 选择 bulk hardware collective、ring、tiled multicast 或 fallback；
-- source-tagged allgather 的 producer 集合、segment id、epoch 必须与 consumer fold contract 对齐。
+- source-tagged allgather 的 producer 集合、segment id、epoch 必须与 consumer fold semantics 对齐。
 
 ### 3.6 DRAM realism 与 deployment layout
 
