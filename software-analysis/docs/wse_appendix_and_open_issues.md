@@ -1,0 +1,317 @@
+# WSE 附录与开放问题
+
+## 定位
+
+本文承接主文档之外的支撑材料：`reduction_state` 形式化、架构与编程模型对照、roadmap 和开放问题。它不作为理解 [wse_operator_language_requirements.md](/mnt/d/codex_workspace/WSE/software-analysis/docs/wse_operator_language_requirements.md) 的前置阅读，也不重复“WSE 算子语言为什么需要 placement / movement / reduction_state / event / prefetch”的主线论证。
+
+附录的职责是回答四类问题：
+
+1. `reduction_state` 为什么能同时表达在线归约、跨核 merge 和 reduce tree 拓扑自由；
+2. CUDA / Ascend C / Groq / Cerebras / Voxel 与 WSE 的关键差异在哪里；
+3. prefill、MoE routing、dynamic dispatch 等后续扩展应放在哪个边界内；
+4. 当前设计还有哪些需要继续验证的开放问题。
+
+## 1. `reduction_state` 形式化
+
+### 1.1 online reduction monoid
+
+`reduction_state` 是一个 online reduction monoid：它用恒定大小的 state 增量消费归约轴，并用可结合的 `merge` 支持树形或环形合并。
+
+两个约束最关键：
+
+- **online**：state 大小不随归约轴长度增长，不能 materialize 完整归约轴。
+- **monoid**：`merge` 至少满足结合律，并有单位元；若声明可交换，编译器可进一步利用乱序到达。
+
+它不是只服务 attention 的特殊机制。`sum`、`online_softmax`、RMSNorm 的平方和都可以落在同一接口上，只是 state 和 `finalize` 不同。
+
+### 1.2 四个 operation
+
+一个 `reduction_state` 至少包含四个 operation：
+
+```mlir
+ddf.reduce_op @name {
+  state = (...)
+
+  init()              -> state
+  update(state, tile) -> state
+  merge(state, state) -> state
+  finalize(state)     -> result
+}
+```
+
+语义分工如下：
+
+| operation | 语义角色 | 常见 lowering |
+|---|---|---|
+| `init` | 单位元 | 本核初始化 |
+| `update` | 吃原始 tile，推进 state | 容量 streaming 轴上的核内 tile kernel |
+| `merge` | 合并两个已成形 state | 跨核 reduce tree / ring，或核内 tile-group tree |
+| `finalize` | 产生最终结果 | 根核或本核 stream 结束后执行 |
+
+`update` / `merge` 的区别是输入类型，不是“核内 / 核间”的硬绑定。`update` 吃原始 tile；`merge` 合并两个 state。核内和核间只是 lowering 位置。
+
+### 1.3 `sum` 退化态
+
+`sum` 是最简单的退化态：
+
+```text
+state    = (sum)
+init     = 0
+update   = sum + tile_partial
+merge    = sum_a + sum_b
+finalize = identity
+```
+
+FFN split-k 的输出是 `partial<k,sum>`，dense 消费前必须经 `cc.reduce @sum` 解析。这里的 `sum` 与 attention 的 `online_softmax` 共用同一个接口，差别只是是否需要 running-max rescale 和最终归一化。
+
+### 1.4 `online_softmax` 满配态
+
+`online_softmax` 的 state 是：
+
+```text
+state = (m, l, acc)
+```
+
+其中 `m` 是 running max，`l` 是 running sum，`acc` 是未归一化的 weighted output accumulator。
+
+`update` 吃一块 K/V tile：
+
+```text
+s    = Q · K_j^T
+m'   = max(m, rowmax(s))
+c    = exp(m - m')
+p    = exp(s - m')
+l'   = l * c + rowsum(p)
+acc' = acc * c + p · V_j
+```
+
+`merge` 合并两个局部 state：
+
+```text
+m   = max(m_a, m_b)
+c_a = exp(m_a - m)
+c_b = exp(m_b - m)
+l   = l_a * c_a + l_b * c_b
+acc = acc_a * c_a + acc_b * c_b
+```
+
+`finalize` 只在最后做一次：
+
+```text
+out = acc / l
+```
+
+`finalize` 不能提前塞进 `update` 或 `merge`，否则会用 partial 分母做归一化，并破坏 `merge` 的结合性。
+
+### 1.5 结合律、交换律与 deterministic mode
+
+`merge @associative` 是拓扑自由的许可证。它允许编译器把跨核合并映射到二叉树、k-ary tree、mesh-aware tree 或 ring 展开后的流水。
+
+`merge @commutative` 允许利用乱序到达。没有可交换性时，系统仍可用固定顺序链或固定拓扑树，但不能把结果顺序交给任意到达顺序。
+
+因此 IR 应保留多个语义档位：
+
+| 档位 | 允许的实现 | 适用场景 |
+|---|---|---|
+| fixed order | 固定顺序合并 | bitwise deterministic 需求 |
+| associative | 树形重排 | 大多数数值归约 |
+| associative + commutative | 乱序到达、任意树 | 可接受非 bitwise 稳定的高性能路径 |
+
+Verifier 检查合法性，cost model 选择拓扑。是否 bitwise deterministic 是语义约束，不应被后端隐式改变。
+
+### 1.6 4 核 reduce tree 示例
+
+以四核 `online_softmax` state 合并为例：
+
+```text
+c0 <- c1
+c2 <- c3
+c0 <- c2
+c0 finalize
+```
+
+投影到每核后：
+
+- `c1` 只计算本地 state，然后 `write_notify` 到 `c0`；
+- `c3` 只计算本地 state，然后 `write_notify` 到 `c2`；
+- `c2` 等 `c3` 的一个 state，执行一次 `merge`，再写给 `c0`；
+- `c0` 等 `c1` 和 `c2` 两个入站 state，做两次 `merge`，最后 `finalize`。
+
+这不是全员 barrier。每个 `wait(counter, N)` 只等待自己的直接 producer；无关核不参与。完成计数只说明“到了几个”，不提供 source identity；需要按来源消费的 allgather 还必须额外携带 source tag / segment id / epoch。
+
+### 1.7 Verifier 规则
+
+`reduction_state` 相关 verifier 至少检查：
+
+1. 沿 sharded 归约轴消费时，不能 materialize 完整轴后再归约；
+2. `merge` 的结合律 / 交换律声明必须和 collective lowering 匹配；
+3. state 大小必须恒定，不依赖归约轴长度；
+4. carried state 必须驻留 L1，不能被普通 double buffer 覆盖；
+5. `partial<axis,op>` 当 dense 用前必须经匹配的 `cc.reduce` 或合法解析；
+6. `write_notify` / `wait` 的 counter 阈值、slot、epoch 必须配平；
+7. 普通 reduce tree 的 dataflow 图必须无环；
+8. `ddf.ring` 需要按有限轮数展开验证：双缓冲、有限 rounds、最近邻依赖、slot/epoch 不冲突。
+
+## 2. 架构与编程模型对照
+
+### 2.1 CUDA / GPU
+
+CUDA / GPU 算子编程通常围绕 HBM / global memory、shared memory / register、thread block 内同步和 kernel boundary 组织。开发者需要关心 tiling、coalescing、occupancy、shared memory 使用和 block 内同步。
+
+关键前提是：global memory 可以作为跨 block、跨 kernel、跨阶段的共享落点。split-K / split-KV 的 partial、临时 workspace 或中间结果，可以先写到 global memory，再由后续 kernel、runtime 或库逻辑 combine。
+
+这不是能力高低的对照，而是抽象边界不同：CUDA 主要解决有 global memory 背景下的 tile compute 与 memory hierarchy 优化问题。
+
+### 2.2 Ascend C / 传统昇腾 NPU
+
+Ascend C / 传统昇腾 NPU 同样强调片上存储、tiling、copy/compute pipeline 和本地 buffer 管理。典型数据路径围绕：
+
+```text
+GM -> L1 / UB / LocalTensor -> compute -> GM
+```
+
+GM / HBM 类全局内存仍可作为跨阶段 workspace。复杂 partial combine 可以通过 GM、runtime 或多 kernel 边界组织。
+
+因此，Ascend C 的显式 copy/compute pipeline 经验对 WSE 的本核 `local DRAM -> L1` 路径有参考价值，但不能直接覆盖 WSE 的跨核 NoC movement、partial 到达、online merge 和 event-driven pipeline。
+
+### 2.3 CUDA / Ascend C / WSE 对照表
+
+| 维度 | CUDA / GPU | Ascend C / 传统昇腾 NPU | WSE |
+|---|---|---|---|
+| 核间共享内存假设 | 有 HBM / global memory | 有 GM / HBM 类全局内存 | 无核间共享 local DRAM |
+| 临时 workspace | 可写 global memory | 可写 GM | 不能依赖核间共享 workspace |
+| partial combine | 常通过 global workspace + 后续 kernel | 常通过 GM / runtime / 多 kernel | 必须在算子内部通过 NoC / collective / `reduction_state` 表达 |
+| 数据搬运重点 | global memory <-> shared memory / register | GM <-> L1 / UB / LocalTensor | local DRAM <-> L1，以及 L1 <-> remote L1 / NoC collective |
+| 通信表达 | 多数 kernel 内不显式表达跨 block 通信 | 主要是核内流水和 GM 访问 | NoC collective / `write_notify` / `on_arrive` 必须进入 IR |
+| 同步模型 | block 内同步强，block 间多依赖 global memory / kernel boundary | 核内 pipeline 同步强，跨核多依赖 GM / runtime 边界 | counter、slot、epoch、source tag、on-arrive pipeline |
+| 编译目标 | tile compute + memory hierarchy + occupancy | tiling + copy/compute pipeline | placement + movement + reduction_state + NoC lowering + elastic prefetch |
+
+WSE 的 local DRAM 是每核私有，不能作为所有核共享的 global workspace。跨核数据交换必须通过远端 L1 写入、硬化 collective 或 event/notify 机制完成。
+
+因此，WSE 的 `cc.allgather`、`cc.broadcast`、`cc.multicast`、`cc.reduce` 在第二层 ddf IR 中是语义一等公民；在第三层 hardware / tile IR 中应能 lowering 到 `hw.noc.allgather`、`hw.noc.broadcast`、`hw.noc.multicast`、`hw.noc.reduce` 或 runtime ABI hook，而不是默认展开为普通 load/store 或点对点 send/recv 循环。
+
+### 2.4 Groq
+
+Groq 的关键对照点是纯 SRAM 和更强的静态可调度性。没有 WSE 这样的 per-core local DRAM S0 路径，编译器更容易把片上数据流、时间表和同步做成接近 cycle-exact 的静态安排。
+
+对 WSE 来说，Groq 的启发是：当没有 local DRAM 波动时，静态数据流和空间编译更自然；但 WSE 引入 local DRAM 后，容量更大，同时也引入 DRAM load 波动、prefetch 深度、bank/layout 和 slack window 问题。WSE 不应默认采用全局 Groq 式 cycle-exact 模型，而应把 async prefetch、multibuffer 和 event-driven pipeline 放进 IR。
+
+### 2.5 Cerebras
+
+Cerebras 的对照点是 wafer-scale dataflow 和片上空间编排。原材料中的判断是：这类纯片上 / weight-streaming 机器在 decode 与 prefill 上的瓶颈与 WSE 不同，因为它没有 WSE 的 per-core local DRAM 容量泄压阀。
+
+对 WSE 的启发不是复制 Cerebras 的用户界面，而是确认一个边界：当工作负载进入 prefill / 大激活区，S0 被复用摊薄，S1 / S2 会重新成为主导，WSE 需要像 SRAM/dataflow 机器一样把 fabric、ring、compute-shift 和 mesh-aware scheduling 作为一等约束。
+
+### 2.6 Voxel
+
+Voxel 与 WSE 属于更接近的一类硬件设想：per-core DRAM / SRAM / NoC 组合，用近核 DRAM 换容量。它的材料价值在于提醒 WSE 设计不能只写理想化的 `bytes / bandwidth`，还要面对 bank、row-buffer、tile-to-core mapping 和 NoC hop。
+
+两者的软件视角不同：
+
+| 维度 | Voxel | WSE 文档目标 |
+|---|---|---|
+| 角色 | 模拟器 / execution plan 描述 | 算子编程语言 / 编译栈 |
+| 界面 | 显式 `compute` / `copy_data` / `sync` / collective | 用户层 placement + reduction_state，ddf IR 承接 movement |
+| 同步 | 暴露 barrier / plan 级同步 | KPN 风格 counter / notify / verifier |
+| 重点 | 评估 mapping 和硬件设计点 | 构造正确、可验证、可 lowering 的语言抽象 |
+
+原材料还指出一个关键分叉：Voxel 讨论中远端 DRAM 可达时，tensor-to-bank / tile-to-core mapping 是一阶杠杆；WSE 假设 local DRAM 严格私有时，跨核只能通过 L1/NoC/collective，`reduction_state` 和 movement 语义成为主要杠杆。
+
+### 2.7 WSE 的独特位置
+
+WSE 处在 CUDA / Ascend C 与纯 SRAM dataflow 机器之间：
+
+- 它不像 CUDA / Ascend C 那样有共享 global memory / GM 可以兜底 partial workspace；
+- 它也不像 Groq / Cerebras 那样完全依赖片上 SRAM / 静态 dataflow；
+- 它用 local DRAM 提供容量，但要求编译器显式管理 `local DRAM -> L1` 和 `L1 -> remote L1 / NoC collective` 两条路径；
+- 它的语言核心不是更多 builtin op，而是 placement、movement、online state、event 和 prefetch 的组合。
+
+## 3. Roadmap
+
+### 3.1 Prefill
+
+Prefill 离开 decode 的 batch=1 / reuse=1 regime。激活 M 轴变大后，权重被复用，S0 不再总是主导，瓶颈会转向 S1 compute 或 S2 NoC。
+
+需要补充的能力：
+
+1. 第一层 DSL 把 batch / sequence 的 M 轴 placement 列为一等放置选择；
+2. 第二层 ddf 增加或完善 `ddf.ring`，表达 nearest-neighbor ring / compute-shift；
+3. verifier 对 ring 做有限轮展开检查，而不是把物理环直接判成死锁；
+4. cost model 从 decode 的 S0-bound 模型切到 `max(S0, S1, S2)`，并识别 S2 上关键路径；
+5. 长 seq attention 需要 ring / striped / zig-zag 负载均衡，避免 causal 三角形拖尾。
+
+### 3.2 MoE top-k routing
+
+MoE top-k routing 是数据依赖 dispatch，不是 `reduction_state` 本身。它决定运行期选择哪些 expert 权重和地址集合。
+
+已有材料给出的方向是：
+
+- expert 权重常驻或按部署期 placement shard；
+- router 小算子产生 `repl` top-k；
+- persistent kernel 用 `resident.lookup @expert[id]` 取得运行期 handle；
+- 条件流式加载选中 expert 权重；
+- 多个 expert 的 gated partial 可折进同一次 `cc.reduce @sum`。
+
+一期可以先不实现完整动态 dispatch，但需要把它作为独立扩展点保留，避免把数据依赖 selection 误归入“三类 L1 容量溢出”。
+
+### 3.3 Token-level dynamic dispatch
+
+Serving 场景中，不同 token / sequence 的 prompt 长度、expert 选择、KV 访问集合可能不同。后续需要补充：
+
+- 按 token 总数而不是序列数做负载均衡；
+- 运行期条件分支对 prefetch window 的影响；
+- `on_arrive` 与条件消费的 verifier 规则；
+- source tag / epoch 在 persistent kernel 跨 token 复用 slot 时的闭合规则。
+
+### 3.4 Sampling 与 scan
+
+Sampling、top-p、prefix count、capacity routing 的 `cumsum` 属于 scan / carry-and-emit 形状。它与 `reduction_state` 共享 online carry，但输出不是最后一个 `finalize` 结果，而是每个位置都可能发射 running value。
+
+因此 scan 不应强塞进当前 `reduction_state` 签名。它可以作为后续 dataflow operation 扩展，复用 up-sweep / down-sweep、stream carry 和 verifier 的一部分规则。
+
+### 3.5 Mesh-aware scheduling
+
+当前主线已经把 NoC collective 设为一等语义和硬件能力。后续 cost model 还需要把 mesh-aware 选择做实：
+
+- reduce tree 边尽量映射到短路径；
+- ring 选择最近邻顺序；
+- allgather 根据 payload 和 regime 选择 bulk hardware collective、ring、tiled multicast 或 fallback；
+- source-tagged allgather 的 producer 集合、segment id、epoch 必须与 consumer fold contract 对齐。
+
+### 3.6 DRAM realism 与 deployment layout
+
+`S0 = bytes / BW` 只是第一阶模型。后续需要把 deployment layout 和 DRAM 现实引入 cost model：
+
+- 权重应按 tile 遍历序做 packed / NZ-like layout；
+- 并发消费的权重、scale / zero-point 元数据应避免 bank/page 冲突；
+- KV / indexer cache 的动态访问需要单独建模；
+- cost model 可把 S0 写成 `bytes / (BW * eta_region)`，用 `eta_region` 表示布局和访问效率。
+
+## 4. Open Issues
+
+| 问题 | 当前判断 | 需要补的工作 |
+|---|---|---|
+| 全模型是否常驻 local DRAM | weight-stationary 需要容量边界 | 建模 `batch_memory -> local_dram -> L1` 两级 S0，或明确多片 scale-out |
+| decode 单 token 延迟 | 不能只看吞吐 S0 利用率 | 给 kernel 边界、reduce tail、小算子 glue 建气泡预算 |
+| quantization 位宽 | decode 纯权重路径对位宽敏感 | 把 sub-byte 权重、packed layout、dequant fusion 放入 cost model |
+| MoE dynamic dispatch | 属于正交控制流 | 打通 `resident.lookup`、条件 prefetch、on-arrive 消费和 verifier |
+| source-tagged allgather | 普通 counter 不表达来源 | 为 peer-segment stream 建 source id / segment id / epoch 规则 |
+| deterministic mode | 结合律不等于 bitwise 稳定 | 为 fixed-order / associative / commutative 三档建立 lowering 约束 |
+| scan / prefix | 不属于当前 `finalize -> single result` 签名 | 设计 carry-and-emit operation，复用 reduction tree substrate |
+| ring verifier | 物理拓扑有环 | 按 rounds 展开，检查双缓冲、有限轮数和 slot/epoch |
+| mesh-aware tree | 小 payload reduce 是延迟约束 | 将 tree/ring/allgather 拓扑选择纳入 cost model |
+| prefill V4 映射 | 参考实现不等于 WSE 方案 | 明确 ring 是 WSE 自做 prefill 的方案，不把它写成 V4 reference 已有能力 |
+
+## 来源
+
+- `software-analysis/wse_reduction_state_dataflow.md`
+- `software-analysis/wse_local_memory_programming_model.md`
+- `software-analysis/ffn-flash-ring-opus-code.md`
+- `software-analysis/wse_document_revision_suggestions.md`
+- `software-analysis/wse_codex_refactor_execution_plan.md`
+- `software-analysis/wse_refactor_simplified_plan.md`
+- `software-analysis/wse_cuda_ascendc_comparison_plan.md`
+
+## 状态
+
+本轮重构完成：已合并 `reduction_state` 形式化、CUDA / Ascend C / Groq / Cerebras / Voxel 对照、roadmap 与开放问题。本文保持附录职责，不承载主文档主线论证。
