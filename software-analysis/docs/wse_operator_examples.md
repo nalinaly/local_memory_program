@@ -268,44 +268,121 @@ HW lowering：local tensor broadcast 是 tile compute；NoC broadcast 可 loweri
 
 对应 IR 规则：shape semantics 与 communication semantics 分离、NoC broadcast / multicast 是硬件一等能力。
 
-### Case 2.9：`cc.reduce @sum` 与 `cc.reduce @attn_online_state`
+### Case 2.9：DDF `cc.reduce` 与 HW `hw.noc.reduce` 的边界
 
-Spec 数学规格 / 目标语义：二者都在消解 partial，但 `sum` 是硬件常见原生归约，`@attn_online_state` 是 Alg 层定义的多字段 state merge。
+本例区分两个容易混淆的概念：
+
+```text
+DDF 层的 cc.reduce：
+  表示跨 core 合并多个 partial / state。
+
+HW 层的 hw.noc.reduce(op=sum/max/...)：
+  表示硬件原生支持的少数内建归约指令。
+```
+
+因此，`cc.reduce` 不等于一定可以 lowering 到 `hw.noc.reduce`。是否能硬化取决于被合并对象、merge 语义、semantic tier、payload / 地址 / core group，以及硬件是否支持该 merge。
+
+#### 2.9.a `cc.reduce @sum`
 
 Alg 算子算法语义：
 
 ```text
 @sum:
-  merge(a,b) = a + b
+  input: numeric tensor partial
+  merge(a, b) = a + b
   finalize = identity
-
-@attn_online_state:
-  fields = (m,l,acc)
-  merge = max 对齐后 rescale l/acc 并合并
-  finalize = acc / l
 ```
 
-DDF IR：
+DDF 数据流描述：
 
 ```mlir
-%y = ddf.cc.reduce %yp, @sum, out=repl
-
-%merged = ddf.cc.reduce %state_partial
-          { state = @attn_online_state,
-            topology = tree_or_ring,
-            semantic_tier = pairwise_tree }
+%y = ddf.cc.reduce %yp {
+  op = @sum,
+  in = partial(axis=K, op=sum),
+  out = repl_or_shard
+}
 ```
 
-verifier 命中规则：`state=@attn_online_state` 必须引用 Alg 层已定义 state；semantic tier 必须与 reduce topology 和到达顺序匹配。
+含义：
 
-HW lowering：
+```text
+多个 core 各自产生同一逻辑输出 tile 的 sum partial。
+DDF 需要把这些 partial 合并成 dense value。
+```
 
-| DDF op | HW lowering |
-|---|---|
-| `cc.reduce @sum` | `hw.noc.reduce(op=sum)` / fixed tree / notify fallback |
-| `cc.reduce @attn_online_state` | programmable merge node / runtime hook / `write_notify + local merge` |
+HW 映射：
 
-对应 IR 规则：`reduction_state` 属于 Alg 层；DDF 层只实例化 merge；`cc.reduce @attn_online_state` 不默认 lowering 到 `hw.noc.reduce(op=sum)`。
+```text
+如果 payload、地址、core group、topology 满足硬件要求：
+  cc.reduce @sum -> hw.noc.reduce(op=sum)
+
+否则：
+  cc.reduce @sum -> fixed tree / write_notify + local add fallback
+```
+
+#### 2.9.b `cc.reduce @attn_online_state`
+
+Alg 算子算法语义：
+
+```text
+@attn_online_state:
+  fields = (m, l, acc)
+
+merge(state_a, state_b):
+  m = max(m_a, m_b)
+  l = l_a * exp(m_a - m) + l_b * exp(m_b - m)
+  acc = acc_a * exp(m_a - m) + acc_b * exp(m_b - m)
+
+finalize(state):
+  out = acc / l
+```
+
+DDF 数据流描述：
+
+```mlir
+%state_global = ddf.cc.reduce %state_partial {
+  state = @attn_online_state,
+  topology = tree_or_ring,
+  semantic_tier = pairwise_tree
+}
+```
+
+含义：
+
+```text
+多个 core 各自产生同一逻辑 softmax 归约轴上的 partial state。
+DDF 需要按 Alg 层定义的 @attn_online_state.merge 合并这些 state。
+```
+
+HW 映射：
+
+```text
+@attn_online_state 是多字段、带 rescale 的 user-defined state merge。
+它通常不能直接 lowering 到 hw.noc.reduce(op=sum)。
+
+可选实现包括：
+  programmable merge node；
+  runtime hook；
+  write_notify + local merge tree。
+```
+
+#### 2.9.c 本例要点
+
+```text
+cc.reduce 是 DDF 层的统一跨核合并抽象；
+hw.noc.reduce 是 HW 层的内建硬件归约能力。
+
+简单内建 op，如 sum/max/min，可能直接硬化；
+user-defined state merge，如 @attn_online_state，通常只能使用 DDF reduce topology + programmable merge / notify fallback。
+```
+
+对应 IR 规则：
+
+```text
+DDF 层实例化 Alg 层定义的 merge；
+HW 层只对硬件支持的内建 op 做原生 reduce；
+semantic tier 决定 DDF reduce topology 是否允许重排、乱序或固定 tree。
+```
 
 ### Case 2.10：`on_arrive` / notify 最小模式
 
@@ -333,148 +410,126 @@ HW lowering：远端 L1 write + notify、event wait、local merge kernel；`wait
 
 对应 IR 规则：event-driven pipeline、source tag 与 counter 不合并、fallback `write_notify` 是合法 lowering。
 
-### Case 2.11：collective lowerability 三种路径
+### Case 2.11：HW 地址规律如何反向约束 DDF 描述
 
-Spec 数学规格 / 目标语义：consumer 需要完整 `X[M,N]`，而 Alg placement intent 是沿 `M` 轴 shard。
+本例说明一个核心问题：DDF 层不能只保留抽象的 `cc.allgather` 名称。HW 层的 NoC collective 指令通常不是任意 send/recv，它往往要求参与 core、源地址、目标地址、payload size 和写入 layout 具有一定规律。
 
-Alg 算子算法语义：`X` 的逻辑值不变，只是 consumer 需要 `repl` 视图。Alg 层不描述 core group、payload 或地址规律。
+因此，硬化 collective 的地址规律要求会反向约束 DDF：DDF 必须让这些规律可表达、可推导、可验证。
 
-输入 dtensor / placement：
+#### 2.11.a Alg 层只表达逻辑分布意图
+
+例如：
 
 ```text
-X: [M, N], placement intent = shard(axis=0)
+X: [M, N]
+placement intent = shard(axis=0)
+consumer requires repl view
 ```
 
-#### 2.11.a 规则 allgather -> `hw.noc.allgather`
+Alg 层只说明：
 
-DDF IR：
+```text
+X 逻辑上沿 M 轴切分；
+后续 consumer 需要完整 X。
+```
+
+Alg 层不描述：
+
+```text
+core group；
+NoC 指令；
+src/dst 地址；
+payload size；
+alignment；
+ring / tree / multicast topology。
+```
+
+#### 2.11.b DDF 层必须补出“可映射”的 movement 描述
+
+如果 DDF 只写：
 
 ```mlir
-%y = ddf.cc.allgather %x {
-  descriptor = {
-    group = @row_group,
-    core_order = row_major,
-    shard_scheme = block,
-    tile_shape = [128, N],
-    dst_layout = concat_by_core_order,
-    payload_bytes = uniform,
-    alignment = 128B,
-    lowering_policy = prefer_hw_collective,
-    fallback_policy = write_notify
-  }
-}
+%y = ddf.cc.allgather %x
 ```
 
-verifier 命中规则：
+这还不够。HW lowering 无法判断它是否能映射到硬化 `hw.noc.allgather`。
 
-- `CollectiveDescriptor` 语义必需字段完整。
-- HW 可映射性字段已经 resolve。
-- group、src/dst slice pattern、payload、alignment 和 dst layout 满足 `hw.noc.allgather` 的 regular address requirement。
-
-HW lowering：`cc.allgather -> hw.noc.allgather`；若 cost model 判断 payload 太小，也可以在 `prefer_hw_collective` 下选择 fallback。
-
-对应 IR 规则：`CollectiveDescriptor`、descriptor completeness、regular address requirement、legality vs profitability、HW collective lowerability。
-
-#### 2.11.b 不规则 shard -> pack/unpack 或 fallback
-
-不规则来自 DDF 细化后的 owner mapping 或 tail shape：
-
-DDF 层发现：
+DDF 至少需要能说明：
 
 ```text
-shard_scheme = irregular
-per-core M slice size 不统一
-src_stride 或 dst_slice_pattern 不规则
+哪些 core 参与；
+每个 core 拥有哪段逻辑 slice；
+每个 core 发送多少数据；
+目标端按什么顺序拼接；
+源 / 目标 layout 是否规则；
+是否存在不规则 tail；
+如果不能硬化，允许什么 fallback。
 ```
 
-DDF 可选择三种合法 plan：
+这可以通过 `CollectiveDescriptor` 表达，但本例的重点不是字段本身，而是：
 
 ```text
-方案 A：pack irregular slices -> regular buffer -> hw.noc.allgather -> unpack
-方案 B：regular body -> hw.noc.allgather, irregular tail -> write_notify
-方案 C：如果 lowering_policy=require_hw_collective 且 fallback_policy=reject，则 verifier error
+DDF 必须证明这个 allgather 是规则的，
+或者显式承认它不规则并选择 fallback。
 ```
 
-DDF IR 摘要：
+#### 2.11.c 两种结果
 
-```mlir
-%packed = ddf.pack %x { reason = collective_lowerability }
-
-%g = ddf.cc.allgather %packed {
-  descriptor = {
-    shard_scheme = block,
-    payload_bytes = uniform,
-    alignment = 128B,
-    lowering_policy = prefer_hw_collective,
-    fallback_policy = pack_unpack
-  }
-}
-
-%y = ddf.unpack %g { dst_layout = original_consumer_layout }
-```
-
-verifier 命中规则：同样是 `cc.allgather` 语义，不同 address pattern 会导致不同 lowering。DDF 必须显式表达 pack/unpack、regular body + irregular tail 或 fallback，不能只保留抽象 allgather 名称。
-
-HW lowering：regular packed buffer 可走 `hw.noc.allgather`；不规则 tail 或全不规则路径走 `write_notify` / scalar tile fallback。
-
-对应 IR 规则：`fallback_policy`、pack/unpack、regular body + irregular tail、`require_hw_collective` 与 `prefer_hw_collective` 区分。
-
-#### 2.11.c regular body + irregular tail split
-
-`M` 的具体数值和是否整除不改变 Alg 数学语义，但会影响 DDF lowerability：
-
-DDF 层发现：
+情况一：DDF 能证明地址规律满足硬件要求。
 
 ```text
-M = 1000
-cores = 8
-HW collective prefers 128-row regular tile or uniform payload
+shard_scheme = block
+per-core payload = uniform
+dst layout = concat_by_core_order
+src/dst alignment satisfies HW requirement
+core group is regular
 ```
 
-DDF 选择拆分：
+则可映射为：
 
 ```text
-regular body:
-  rows covered by uniform 128-row tiles
-  lowering_policy = prefer_hw_collective
-  fallback_policy = regular_body_tail
-
-irregular tail:
-  remaining rows
-  lowering_policy = force_notify
-  fallback_policy = write_notify
+cc.allgather -> hw.noc.allgather
 ```
 
-DDF IR 摘要：
+情况二：DDF 发现地址不规则。
 
-```mlir
-%body = ddf.cc.allgather %x_body {
-  descriptor = {
-    shard_scheme = block,
-    tile_shape = [128, N],
-    payload_bytes = uniform,
-    alignment = 128B,
-    padding = none,
-    lowering_policy = prefer_hw_collective,
-    fallback_policy = regular_body_tail
-  }
-}
-
-%tail = ddf.move.write_notify %x_tail -> %dst_tail
-        { reason = irregular_tail }
-
-%y = ddf.concat %body, %tail
+```text
+per-core slice size 不一致；
+src stride 不规则；
+dst layout 需要复杂 permute；
+tail 不能满足 payload/alignment 要求。
 ```
 
-verifier 命中规则：尾部不规则不应让整个 collective 失去硬化机会；regular body 与 irregular tail 必须分别有可验证的 descriptor / fallback plan。
+则不能假装仍然是同一个可硬化 allgather。DDF 必须选择：
 
-HW lowering：regular body 走 `hw.noc.allgather`；irregular tail 走 `write_notify` 或 scalar/tile-wise fallback。
+```text
+pack -> hw.noc.allgather -> unpack
+regular body -> hw.noc.allgather, tail -> write_notify fallback
+直接 write_notify fallback
+或要求上层改变 tiling / placement
+```
 
-对应 IR 规则：regular body、irregular tail、DDF tiling 反向调整、legality vs profitability、fallback_policy。
+#### 2.11.d 本例要点
+
+```text
+NoC 硬化 collective 的地址规律要求，不只是 HW 层内部细节。
+它会反向约束 DDF 的 placement 细化、tiling、layout、owner mapping 和 movement 描述。
+
+DDF 的职责不是让用户手写通信脚本，
+而是把 Alg 层的抽象分布意图转化为 HW 层可判断的分布式数据流描述。
+```
+
+对应 IR 规则：
+
+```text
+CollectiveDescriptor 用于描述 DDF movement 的可映射性；
+verifier 检查该 movement 是否满足硬化 collective 的 legality；
+cost model 在合法实现之间选择 hw collective、pack/unpack、tail split 或 fallback。
+```
 
 ## 3. 综合算子示例
 
-本节不重新定义基础规则，只展示 FFN / FlashAttention / KV shard 如何组合前文 case。
+本节不重新定义基础规则，只展示 FFN、FlashAttention、KV shard decode 和 Ring movement 如何组合前文 case。
 
 ### Case 3.1：FFN 权重过大
 
@@ -634,76 +689,131 @@ HW lowering：本核部分是 tile matmul、rowmax / exp / rowsum、acc rescale�
 
 对应 IR 规则：Spec/Alg/DDF/HW 分层、`reduction_state` Alg 语义定义、capacity streaming、cross-core merge、user-defined merge lowering 边界。
 
-### Case 3.3：KV shard / Ring movement
+### Case 3.3：KV shard decode：local update + cross-core state merge
 
-Spec 数学规格 / 目标语义：每个 query 看到完整 KV 逻辑序列，输出等价于 Spec reference semantics。
-
-Alg 算子算法语义：KV shard / ring 的 Alg 层只说明“谁拥有哪段逻辑序列”和“输出由谁负责”，不指定 NoC 拓扑。
-
-decode 形态：
-
-- `Q` 通常以 `repl@l1` 被每个 KV shard owner 使用。
-- `K/V cache` 沿 seqlen / `S` 切分，每个 core 对本地 `S_local` 执行 `@attn_online_state.update`。
-- per-core state 属于同一个逻辑 softmax 归约轴，必须按 `@attn_online_state.merge` 合并后才能 `finalize`。
-- Alg 层声明 semantic tier，例如 `pairwise_tree`；tree / ring / notify tree 属于 DDF/HW。
-
-prefill / ring 形态：
-
-- `Q` 和 `K/V` 都可沿 seqlen shard，每个 core 负责 `Q_local` 的输出 rows。
-- 对每个 `Q_local`，Alg 层只表达“对所有 KV segments 做同一个 `@attn_online_state.update` fold”。
-- KV 段的到达顺序、邻接关系和 event pipeline 由 DDF `ddf.ring` 描述；ring 是 movement topology，不是新的 `reduction_state`。
-
-输入 dtensor / placement：
+Spec 数学规格 / 目标语义：每个 query 的最终输出仍等价于：
 
 ```text
-Q: repl 或 shard<Sq>@l1
-K/V cache: shard<S>@local_dram
-state: @attn_online_state@l1
+O = softmax(QK^T)V
 ```
 
-DDF IR，decode merge tree：
+该公式只作为 reference semantics，不是 Alg / DDF opaque op。
+
+本例关注 decode 场景下的 KV ownership：`K/V cache` 沿 sequence 轴切分到多个 core，每个 core 只拥有本地 `S_local` 段。由于每个 core 只能基于本地 KV 片段计算一段 partial attention state，因此最终输出前必须把这些 state 按 `@attn_online_state.merge` 合并。
+
+Alg 算子算法语义：
+
+```text
+Q: 通常为 repl，或 broadcast 到 KV shard owners
+K/V cache: shard(axis=S)
+state: @attn_online_state(m, l, acc)
+
+每个 core 对本地 K/V segment 执行：
+  state_local = fold(update, K_local, V_local)
+
+所有 state_local 属于同一个逻辑 softmax 归约轴，
+必须 merge 后才能 finalize。
+```
+
+DDF 数据流描述：
 
 ```mlir
 %state_local = ddf.stream axis=Sk_local, carry=%state0 {
 ^tile(%j, %state):
-  ...
   %next = ddf.reduce.update @attn_online_state
           %state, %Q, %K_tile, %V_tile
   ddf.yield %next
 }
 
-%state_global = ddf.cc.reduce %state_local
-                { state = @attn_online_state,
-                  topology = tree,
-                  semantic_tier = pairwise_tree }
+%state_global = ddf.cc.reduce %state_local {
+  state = @attn_online_state,
+  topology = tree_or_two_level,
+  semantic_tier = pairwise_tree
+}
 
 %O = ddf.reduce.finalize @attn_online_state %state_global
 ```
 
-DDF IR，prefill ring：
+分层解释：KV shard 首先带来的是 ownership 与 state merge 问题。DDF 可以选择 tree、two-level tree、ring merge 或 notify tree 等不同拓扑；但这些 topology 是 DDF / HW 层的选择，不属于 Alg 层语义。
+
+HW 映射：
+
+```text
+local update:
+  lowering 到本核 tile compute、local DRAM load / prefetch、L1 state update。
+
+cross-core state merge:
+  @attn_online_state 是多字段 state merge，通常不能直接映射为 hw.noc.reduce(op=sum)。
+  可选择 programmable merge node、runtime hook 或 write_notify + local merge tree。
+```
+
+对应 IR 规则：
+
+```text
+KV shard 产生 per-core attention state；
+@attn_online_state 的 update / merge / finalize 来自 Alg 语义定义；
+DDF 层选择 state merge topology；
+HW 层决定 programmable merge / notify fallback。
+```
+
+### Case 3.4：Ring movement：KV segment circulation as movement topology
+
+本例关注的不是 KV shard 本身，而是当 K/V segment 需要在 core 间流动时，DDF 如何表达 ring movement 与 event-driven pipeline。
+
+Ring 不是新的 attention 语义，也不是新的 `reduction_state`。Ring 只是 movement topology：它让 KV segment 沿 core 顺序传递，使每个 core 在收到当前 KV segment 后立即对自己的 `Q_local` 执行 `@attn_online_state.update`。
+
+Alg 算子算法语义：
+
+```text
+对每个 Q_local，逻辑上需要 fold 所有 KV segments。
+Alg 层不指定这些 KV segments 以 tree、ring、broadcast 还是 allgather 方式到达。
+```
+
+DDF 数据流描述：
 
 ```mlir
 %state = ddf.ring axis=core, rounds=%P, slots=2,
                   carry=%state0, init_payload=%kv_local {
 ^round(%r, %kv_cur, %state_in):
-  ddf.move.write_notify %kv_cur -> next_neighbor,
-      %slot[(%r + 1) mod 2], incr %nbr_ctr,
-      tag=(%src_id, %r, %epoch)
-
   %state_next = ddf.reduce.update @attn_online_state
                 %state_in, %Q_local, %kv_cur.K, %kv_cur.V
 
+  ddf.move.write_notify %kv_cur -> next_neighbor,
+      %slot[(%r + 1) mod 2],
+      incr %nbr_ctr,
+      tag=(%src_id, %r, %epoch)
+
   ddf.wait %my_ctr, 1
   %kv_next = ddf.slot_read %slot[(%r + 1) mod 2]
+
   ddf.yield (%kv_next, %state_next)
 }
 ```
 
-verifier 命中规则：`ddf.ring` 按轮展开检查有限轮、`slots >= 2`、slot / counter / epoch 配平；decode state merge 的 semantic tier 与 topology 匹配。ring topology 还需要描述 ring order、per-hop payload、slot layout 和 fallback_policy，使 HW lowering 能判断使用硬化 ring / multicast path 还是 `write_notify` pipeline。
+slot / counter / epoch：
 
-HW lowering：decode tree 可使用 programmable merge / runtime hook / notify tree；ring 用 NoC movement 或 `write_notify` 传递 payload，local update 仍是本核 tile compute。
+```text
+slot：接收方 L1 中的 KV segment 接收槽位；
+counter：记录当前 round 需要的数据是否到达；
+epoch：区分同一 slot 在不同流水轮次中的版本；
+on_arrive / notify：让数据到达后即可被消费，而不是退化到全局 barrier。
+```
 
-对应 IR 规则：movement topology 与 `reduction_state` 分离、ring 不是 state、本地 update 与跨核 merge 分层、event pipeline。
+HW 映射：
+
+```text
+若 ring order、payload、slot layout 满足硬件要求，可映射到硬化 NoC movement / multicast path；
+否则 fallback 到 write_notify pipeline。
+```
+
+对应 IR 规则：
+
+```text
+ring 是 movement topology；
+@attn_online_state 仍是 Alg 层定义的 state；
+DDF 层负责 slot / counter / epoch / event pipeline；
+HW 层负责 NoC movement 或 write_notify fallback。
+```
 
 ## 4. DeepSeek 轻量组合映射
 
@@ -729,7 +839,7 @@ L1 residency / placement 假设：
 | `wkv` 当前 token KV 投影 | Case 2.1 或本地变体 | repl 或 split-k | replica 免通信或 tiny reduce |
 | RoPE | 本地 map | local compute | 无 |
 | indexer 压缩+打分 | Case 3.2 变体 | stream + Alg-defined state | 必要时 state reduce |
-| 稀疏注意力 over top blocks | Case 3.2 / 3.3 | `@attn_online_state` + KV shard | `cc.reduce {state=@attn_online_state}` 或 ring |
+| 稀疏注意力 over top blocks | Case 3.2 / 3.3 / 3.4 | `@attn_online_state` + KV shard / ring movement | `cc.reduce {state=@attn_online_state}` 或 ring movement |
 | `wo_a` / `wo_b` 输出投影 | Case 2.1 / 3.1 | split-k down projection | `cc.reduce @sum` |
 | MoE gate | 本地 map | repl router | 无或 tiny movement |
 | MoE expert FFN | Case 3.1 | up/gate split-n，down split-k | expert partial 合并一次 reduce |
@@ -747,14 +857,18 @@ L1 residency / placement 假设：
 | owner-preserving shape/layout | 2.4, 2.6, 2.8 | 本地 map / norm | RoPE / local transform |
 | owner-changing 必须 movement | 2.5, 2.7 | 3.1 consumer demand | shard 到 repl 的派生 movement |
 | tensor broadcast 与 NoC broadcast 区分 | 2.6, 2.8 | bias / residual local map | 小权重 / bias local use |
-| `reduction_state` 属于 Alg 层 | 2.9 | 3.2, 3.3 | sparse attention / indexer |
-| `@attn_online_state` 非 DDF builtin | 2.9 | 3.2, 3.3 | sparse attention |
+| `reduction_state` 属于 Alg 层 | 2.9 | 3.2, 3.3, 3.4 | sparse attention / indexer |
+| `@attn_online_state` 非 DDF builtin | 2.9 | 3.2, 3.3, 3.4 | sparse attention |
+| DDF `cc.reduce` vs HW `hw.noc.reduce` | 2.9 | 3.1, 3.2, 3.3 | sum reduce / attention state merge |
+| KV shard decode / per-core state merge | 2.9 | 3.3 | KV shard state merge |
 | programmable merge / runtime hook / notify fallback | 2.9, 2.10 | 3.2, 3.3 | KV shard state merge |
-| event-driven pipeline | 2.10 | 3.3 | ring / fallback movement |
-| 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.3 | 结构性 collective |
-| `CollectiveDescriptor` / lowerability | 2.11.a, 2.11.b | 3.1, 3.3 | split-n allgather / KV shard |
+| event-driven pipeline | 2.10 | 3.4 | ring / fallback movement |
+| Ring movement / slot-counter-epoch | 2.10 | 3.4 | ring movement |
+| 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.4 | 结构性 collective |
+| HW 地址规律反向约束 DDF movement 描述 | 2.11 | 3.1, 3.4 | split-n allgather / ring movement |
+| `CollectiveDescriptor` / lowerability | 2.11 | 3.1, 3.4 | split-n allgather / ring movement |
 | `MovementPlan` | 2.5 | owner-changing transform | transpose / redistribute |
-| regular body + irregular tail | 2.11.b, 2.11.c | 3.1 consumer demand | 不整除 shard / tail fallback |
-| lowering_policy / fallback_policy | 2.11.a, 2.11.b, 2.11.c | 3.3 ring fallback | allgather / ring / sparse movement |
+| regular body + irregular tail | 2.11 | 3.1 consumer demand | 不整除 shard / tail fallback |
+| lowering_policy / fallback_policy | 2.11 | 3.4 ring fallback | allgather / ring / sparse movement |
 
 这些示例覆盖三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放在开放问题中处理。

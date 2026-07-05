@@ -69,7 +69,7 @@
     <section class="hero">
       <p class="eyebrow">Examples 概要</p>
       <h1>用 casebook 验证 owner、movement、reduction_state 与 lowerability</h1>
-      <p class="lead">示例文档不重新定义规范，而是把 IR 规则落到 matmul、shape/layout transform、FlashAttention、KV shard 和 DeepSeek decode 的组合映射上。</p>
+      <p class="lead">示例文档不重新定义规范，而是把 IR 规则落到 matmul、shape/layout transform、FlashAttention、KV shard decode、Ring movement 和 DeepSeek decode 的组合映射上。</p>
       <div class="case-list" aria-label="case groups">
         <span class="pill">partial vs shard</span>
         <span class="pill">owner-preserving / changing</span>
@@ -91,12 +91,12 @@
         <p class="muted">owner-preserving transpose / broadcast 可 local lowering；owner-changing 必须生成 movement 或 <code>MovementPlan</code>。</p>
       </article>
       <article class="card amber">
-        <h3>Reduction state</h3>
-        <p class="muted"><code>cc.reduce @sum</code> 与 <code>cc.reduce @attn_online_state</code> 的 HW lowering 边界不同。</p>
+        <h3>DDF reduce vs HW reduce</h3>
+        <p class="muted"><code>cc.reduce</code> 是 DDF 跨核合并抽象；<code>hw.noc.reduce(op=sum)</code> 只是 HW 原生归约的一种 lowering。</p>
       </article>
       <article class="card rose">
         <h3>Lowerability</h3>
-        <p class="muted">规则 allgather、pack/unpack fallback、regular body + irregular tail 组成三条典型路径。</p>
+        <p class="muted">NoC 地址规律反向约束 DDF movement 描述；DDF 必须证明规则性，或显式选择 fallback。</p>
       </article>
     </section>
 
@@ -111,9 +111,9 @@
         <tr><td>2.3 partial + allgather</td><td>多个 partial 被收集</td><td>allgather 只能收集 partial，不能完成算术 combine</td><td>partial 的最终解析必须是 reduce / merge。</td></tr>
         <tr><td>2.4 / 2.5 transpose</td><td>同样的 tensor transpose，不同 owner mapping</td><td>owner-preserving 可 local；owner-changing 需要 <code>MovementPlan</code></td><td>shape op 默认只能 owner-preserving。</td></tr>
         <tr><td>2.6 / 2.7 broadcast</td><td>tensor broadcast 可能需要 repl view</td><td>本地 broadcast 或先 <code>cc.allgather</code> 再 local broadcast</td><td>tensor broadcast 与 NoC broadcast 分离。</td></tr>
-        <tr><td>2.9 state reduce</td><td><code>@sum</code> 或 <code>@attn_online_state</code></td><td>硬化 sum reduce 或 programmable merge / fallback</td><td>user-defined state 不默认映射到 <code>op=sum</code>。</td></tr>
+        <tr><td>2.9 DDF reduce / HW reduce 边界</td><td><code>@sum</code> 或 <code>@attn_online_state</code></td><td>DDF <code>cc.reduce</code> 统一表达跨核合并；HW 只对内建 op 原生硬化</td><td><code>cc.reduce @attn_online_state</code> 通常需要 programmable merge / notify fallback。</td></tr>
         <tr><td>2.10 on-arrive</td><td>多个 producer 片段异步到达</td><td>source-tagged stream、slot、counter、epoch</td><td>event-driven pipeline 不是全局 barrier。</td></tr>
-        <tr><td>2.11 lowerability</td><td>规则或不规则 allgather</td><td>HW collective、pack/unpack、body + tail 或 notify fallback</td><td>descriptor / policy 决定可映射性与 fallback。</td></tr>
+        <tr><td>2.11 HW 地址规律反向约束 DDF</td><td>Alg 只给出 shard + repl consumer demand</td><td>DDF 补出 core group、slice、payload、layout、tail 和 fallback 信息</td><td><code>CollectiveDescriptor</code> 是工具，主角是 DDF movement 的可映射性。</td></tr>
       </tbody>
     </table>
 
@@ -125,7 +125,8 @@
       <tbody>
         <tr><td>FFN 权重过大</td><td>权重 tile / expert projection</td><td>split-k partial、split-n shard、allgather / reduce</td><td>placement 如何推出 communication，而不是用户手写通信脚本。</td></tr>
         <tr><td>FlashAttention</td><td><code>QK^T</code> 中间值</td><td><code>@attn_online_state</code>、stream update、finalize</td><td>softmax / attention 只作为 Spec reference，不作为 DDF opaque op。</td></tr>
-        <tr><td>KV shard / Ring</td><td>输入或 KV cache</td><td>movement、state merge、event pipeline</td><td>ring 是供数拓扑，reduce tree 是合 state 拓扑。</td></tr>
+        <tr><td>KV shard decode</td><td>KV cache ownership</td><td>local update、cross-core state merge、programmable merge / fallback</td><td>KV shard 首先是 owner / placement 问题，不等于 ring。</td></tr>
+        <tr><td>Ring movement</td><td>KV segment circulation</td><td>movement topology、slot、counter、epoch、event pipeline</td><td>ring 是供数拓扑，不是新的 attention 语义或 reduction_state。</td></tr>
       </tbody>
     </table>
 
@@ -150,29 +151,42 @@
         </ul>
       </article>
       <article class="card amber">
-        <h3>KV shard / Ring movement</h3>
+        <h3>KV shard decode</h3>
         <ul class="muted">
-          <li>decode：Q repl，KV 沿 seqlen shard，各核先得本地 state。</li>
-          <li>跨核合并用 <code>cc.reduce {state=@attn_online_state}</code>。</li>
-          <li>prefill：KV 段沿 ring 到达，对本核 Q rows 做 online update。</li>
-          <li>ring 是供数拓扑，state merge 是 reduction 语义。</li>
+          <li><code>K/V cache</code> 沿 sequence 轴 shard，每个 core 只拥有本地 <code>S_local</code>。</li>
+          <li>每核先执行 <code>@attn_online_state.update</code> 得到 local state。</li>
+          <li>多个 local state 必须按 <code>@attn_online_state.merge</code> 跨核合并。</li>
+          <li>DDF 选择 tree、two-level tree、ring merge 或 notify tree；这不是 Alg 层语义。</li>
+        </ul>
+      </article>
+      <article class="card green">
+        <h3>Ring movement</h3>
+        <ul class="muted">
+          <li>每个 <code>Q_local</code> 逻辑上 fold 所有 KV segments。</li>
+          <li>KV segment 沿 core 顺序流动，到达后立即 update 本地 state。</li>
+          <li><code>slot / counter / epoch</code> 支撑同一接收槽位的流水复用。</li>
+          <li>满足地址规律时可走硬化 NoC movement；否则走 <code>write_notify</code> pipeline。</li>
         </ul>
       </article>
     </section>
 
-    <h2>Case 2.11：collective lowerability 三种路径</h2>
+    <h2>Case 2.11：HW 地址规律如何反向约束 DDF 描述</h2>
     <section class="grid">
       <article class="card green">
-        <h3>2.11.a 规则 allgather</h3>
-        <p class="muted">语义必需字段与 HW 可映射性字段齐备，可 lowering 到 <code>hw.noc.allgather</code>。</p>
+        <h3>2.11.a Alg 只表达逻辑意图</h3>
+        <p class="muted">例如 <code>X shard(axis=0)</code> 且 consumer 需要 repl view。Alg 不描述 core group、NoC 指令、地址、payload 或 topology。</p>
       </article>
       <article class="card amber">
-        <h3>2.11.b 不规则 shard</h3>
-        <p class="muted">通过 pack/unpack 或 fallback 保留语义，不把 irregular pattern 伪装成硬化 collective。</p>
+        <h3>2.11.b DDF 补出可映射 movement</h3>
+        <p class="muted">DDF 至少说明参与 core、每核 slice、payload、目标拼接顺序、layout 规律、tail 与 fallback。</p>
       </article>
       <article class="card rose">
-        <h3>2.11.c body + tail</h3>
-        <p class="muted">regular body 走硬化 collective，irregular tail 走 <code>write_notify</code> 或 scalar tile fallback。</p>
+        <h3>2.11.c 两种结果</h3>
+        <p class="muted">规则时 <code>cc.allgather -> hw.noc.allgather</code>；不规则时 pack/unpack、regular body + tail、notify fallback 或调整 tiling。</p>
+      </article>
+      <article class="card blue">
+        <h3>2.11.d 本例要点</h3>
+        <p class="muted"><code>CollectiveDescriptor</code> 是描述工具，不是主角；主角是 HW 地址规律对 DDF 描述的反向约束。</p>
       </article>
     </section>
 
@@ -184,8 +198,9 @@
       <tbody>
         <tr><td>是否需要跨核 movement</td><td>2.2, 2.5, 2.7, 3.1</td><td>consumer 需要的 owner / placement 是否与 producer 输出一致？</td></tr>
         <tr><td>是否需要 reduction_state</td><td>2.1, 2.9, 3.2, 3.3</td><td>是否必须看完整归约轴，又不能 materialize full-axis 中间值？</td></tr>
-        <tr><td>能否使用硬化 collective</td><td>2.11.a/b/c, 3.1, 3.3</td><td>descriptor 的 HW 可映射性字段是否可 resolve，payload / layout 是否规则？</td></tr>
-        <tr><td>fallback 是否仍合法</td><td>2.10, 2.11.b/c</td><td>是否显式表达 slot、counter、epoch、pack/unpack 或 tail dataflow？</td></tr>
+        <tr><td>KV shard 是否必须 ring</td><td>3.3, 3.4</td><td>KV shard 是 ownership / state merge 问题；ring 是可选 movement topology。</td></tr>
+        <tr><td>能否使用硬化 collective</td><td>2.11, 3.1, 3.4</td><td>DDF 是否能证明 core group、payload、src/dst layout、tail 与 fallback 都可验证？</td></tr>
+        <tr><td>fallback 是否仍合法</td><td>2.10, 2.11, 3.4</td><td>是否显式表达 slot、counter、epoch、pack/unpack 或 tail dataflow？</td></tr>
       </tbody>
     </table>
 
@@ -197,7 +212,7 @@
       <tbody>
         <tr><td><code>wq_a</code> / <code>wo</code></td><td>Case 2.1 / 3.1</td><td>split-k matmul，末端 <code>cc.reduce @sum</code>。</td></tr>
         <tr><td><code>wq_b</code></td><td>Case 2.2 / 3.1</td><td>split-n 输出 shard，必要时由 consumer demand 派生 allgather。</td></tr>
-        <tr><td>稀疏注意力 / indexer</td><td>Case 3.2 / 3.3</td><td><code>@attn_online_state</code> + KV shard state merge 或 ring。</td></tr>
+        <tr><td>稀疏注意力 / indexer</td><td>Case 3.2 / 3.3 / 3.4</td><td><code>@attn_online_state</code> + KV shard state merge 或 ring movement。</td></tr>
         <tr><td>RoPE / RMSNorm / residual</td><td>owner-preserving local map</td><td>本地 tile compute，不引入跨核 movement。</td></tr>
       </tbody>
     </table>
@@ -214,7 +229,7 @@
       </article>
       <article class="card">
         <h3>Lowering boundaries</h3>
-        <p class="muted">覆盖 programmable merge、event-driven pipeline、CollectiveDescriptor、MovementPlan 和 fallback policy。</p>
+        <p class="muted">覆盖 DDF <code>cc.reduce</code> 与 HW <code>hw.noc.reduce</code> 边界、programmable merge、event pipeline、CollectiveDescriptor、MovementPlan 和 fallback policy。</p>
       </article>
     </section>
 
