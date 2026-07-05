@@ -108,7 +108,7 @@ decode 下单 token 激活小，权重或 KV 流经常把瓶颈钉在 S0。语�
 
 ## 2. 语言新要求
 
-本章只列出语言必须具备的表达能力，完整 ddf IR 与 hardware lowering 规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
+本章只列出语言必须具备的表达能力，完整 DDF IR 与 hardware lowering 规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
 ### 2.1 memory space type
 
@@ -374,7 +374,7 @@ DDF 层是 WSE 相对 GPU-style tile DSL 的核心增量。它显式表达：
 
 DDF 层决定通信服务于什么语义，但不把所有通信过早降成某种点对点软件循环。完整规范见 [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)。
 
-在 CUDA / Ascend C 中，不规则 layout transform 常可借助 GM / global memory 中转；在 WSE 中，local DRAM 私有，跨核 movement 不能隐式退回共享 GM workspace，因此地址规律会成为 collective lowerability 的一等约束。这个约束反馈到 DDF 的 tiling、layout 和 movement plan，但不改变 Alg 层数学语义。
+在 CUDA / Ascend C 中，不规则 layout transform 常可借助 GM / global memory 中转；在 WSE 中，local DRAM 私有，跨核 movement 不能隐式退回共享 GM workspace，因此地址规律会成为集合通信可映射性的一等约束。这个约束反馈到 DDF 的 tiling、layout 和 movement plan，但不改变 Alg 层数学语义。
 
 ### 5.3 HW 层 IR：本地程序视角，但能发起硬件通信
 
@@ -452,7 +452,7 @@ Verifier 至少需要覆盖以下规则：
 - **L1 residency**：标为 `l1` 的激活、中间值和 `reduction_state` 不能 spill 到 `local_dram`，否则会和权重 / KV 抢 S0。
 - **no full-axis materialization**：沿归约轴需要看完整轴的算子，不能先 materialize 整轴再计算；必须经 online `reduction_state`。
 - **placement closure**：`partial<axis, op>` 当 dense / repl consumer 使用前，必须通过匹配的 `cc.reduce`、reduce-scatter 或合法 `reduction_state.merge` 路径解析；`shard<axis>` 若被需要 `repl` 的 consumer 使用，才通过 `cc.allgather`、broadcast / multicast 派生路径解析，或将 consumer 改写为 shard-aware。
-- **reduction_state legality**：state 大小恒定；`merge` 的结合律、交换律和语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 的可结合性。
+- **reduction_state 合法性**：state 大小恒定；`merge` 的结合律、交换律和语义档位与 lowering 策略匹配；`finalize` 不破坏 `merge` 的可结合性。
 - **collective compatibility**：placement、layout、alignment、stride、packing 和 core group 必须满足所选硬化 collective 的地址规律。
 - **slot / counter / epoch 配平**：每个 wait 的 producer 数、slot 生命周期和 epoch 复用必须静态配平，防止旧事件污染新 token 或覆盖未消费数据。
 - **dataflow 无非法环**：普通 reduce tree 必须无环；ring 这类有限轮 systolic 拓扑需要按轮展开后验证。
@@ -460,13 +460,15 @@ Verifier 至少需要覆盖以下规则：
 
 ### 7.2 Cost model：选择 placement、movement 和 overlap 策略
 
-Cost model 关注的是 S0 / S1 / S2 的包络，而不是单点 cycle 表：
+Cost model 关注的是三条流水在重叠之后谁落在关键路径上，而不是单点 cycle 表。稳定流式阶段可以先用下面的近似判断主导项：
 
 ```text
-T_layer ~= max(S0: local_dram -> L1,
-               S1: tile compute,
-               S2: NoC movement / collective)
+T_steady ~= max(S0: local_dram -> L1,
+                S1: tile compute,
+                S2: NoC movement / collective)
 ```
+
+真实延迟还要叠加 pipeline fill / drain、tail reduce、同步气泡和 prefetch 失败等非稳态开销。
 
 它需要判断：
 
@@ -522,6 +524,6 @@ Verifier 不能为了性能改变语义；cost model 不能选择 verifier 不�
 
 更多 IR 细节、示例推导和开放问题见以下支撑文档：
 
-- [WSE ddf IR 与 Hardware Mapping](./wse_ir_and_hardware_mapping.md)
+- [WSE DDF IR 与 Hardware Mapping](./wse_ir_and_hardware_mapping.md)
 - [WSE 算子示例](./wse_operator_examples.md)
 - [WSE 附录与开放问题](./wse_appendix_and_open_issues.md)

@@ -5,7 +5,7 @@
 这组文档的主线是：WSE local memory 架构取消了跨核 shared global memory 的隐式兜底，因此算子语言必须显式表达 owner / placement、movement、partial/state merge 和 event pipeline；同时，硬化 NoC collective 又要求 DDF 层提供可验证的地址、payload、core group 和 topology 描述，以支撑 HW 层判断可映射性并选择 fallback。
 
 1. [wse_operator_language_requirements.md](./wse_operator_language_requirements.md)
-   主文档，说明 local memory 如何推出 owner / placement / movement / reduction_state / lowerability 这些语言要求。先读这里。
+   主文档，说明 local memory 如何推出 owner / placement / movement / reduction_state / 可映射性约束这些语言要求。先读这里。
 
 2. [wse_ir_and_hardware_mapping.md](./wse_ir_and_hardware_mapping.md)
    IR 与硬件映射规范，说明 Alg 语义定义、DDF 数据流描述、HW 可映射性约束之间的边界。

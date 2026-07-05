@@ -523,13 +523,71 @@ DDF 的职责不是让用户手写通信脚本，
 
 ```text
 CollectiveDescriptor 用于描述 DDF movement 的可映射性；
-verifier 检查该 movement 是否满足硬化 collective 的 legality；
+verifier 检查该 movement 是否满足硬化 collective 的合法性；
 cost model 在合法实现之间选择 hw collective、pack/unpack、tail split 或 fallback。
 ```
 
+### Case 2.12：RMSNorm：装得下但仍不作为 opaque op
+
+RMSNorm 是一个重要反例：它的 hidden 维通常可以装进本核 L1，因此从容量角度看，不一定需要 streaming 或跨核 movement。但它仍不应该作为 DDF opaque op。
+
+原因不是硬件合法性，而是抽象边界：
+
+```text
+RMSNorm = map(square) + reduction_state(sum_sq) + finalize(rsqrt / scale)
+```
+
+如果把它固化为 `ddf.rmsnorm` 黑盒，就会隐藏：
+
+- `sum_sq` state；
+- `finalize` 中 eps 放置、rsqrt、scale 的融合边界；
+- LayerNorm / QK-norm / norm-scale fusion 等变体；
+- placement 对是否需要 cross-core merge 的影响。
+
+Alg 语义定义：
+
+```text
+@rms_state:
+  fields = (count, sum_sq)
+
+update(state, x_tile):
+  count += numel(x_tile)
+  sum_sq += sum(x_tile * x_tile)
+
+merge(a, b):
+  count = count_a + count_b
+  sum_sq = sum_sq_a + sum_sq_b
+
+finalize(x, state):
+  x * rsqrt(sum_sq / count + eps) * gamma
+```
+
+placement 影响：
+
+```text
+x: repl
+  每个 core 都有完整 hidden vector，可本地 update / finalize，
+  不触发 cross-core merge。
+
+x: shard(axis=H)
+  每个 core 只有局部 sum_sq；
+  dense finalize 前必须先 cc.reduce @rms_state 或等价 sum_sq merge。
+```
+
+DDF 数据流描述：
+
+```mlir
+%state0 = ddf.reduce.init @rms_state
+%state1 = ddf.reduce.update @rms_state %state0, %x_tile
+%state_full = ddf.cc.reduce %state1 { state = @rms_state }
+%y = ddf.reduce.finalize @rms_state %x, %state_full
+```
+
+对应 IR 规则：`reduction_state` 与 placement 正交；同一个 `reduction_state` 在 `repl` placement 下可以零 movement，在 `shard` placement 下才触发 cross-core merge。RMSNorm 不作为 opaque op，不是因为它一定装不下，而是因为 Alg 层需要暴露 `reduction_state`、`finalize` 和 placement 这些可组合边界。
+
 ## 3. 综合算子示例
 
-本节不重新定义基础规则，只展示 FFN、FlashAttention、KV shard decode 和 Ring movement 如何组合前文 case。
+本节不重新定义基础规则，只展示 FFN、FlashAttention、KV shard decode、Ring movement 和 movement 一等性的对照如何组合前文 case。
 
 ### Case 3.1：FFN 权重过大
 
@@ -815,6 +873,43 @@ DDF 层负责 slot / counter / epoch / event pipeline；
 HW 层负责 NoC movement 或 write_notify fallback。
 ```
 
+### Case 3.5：为什么 movement 必须一等：helion / GPU / WSE 对照
+
+本例说明为什么 WSE 不能把 movement 藏在 `attention` 参数或后端黑盒中，而必须把 `stream / ring / reduce_tree / allgather` 作为 DDF 层的一等 movement / topology。
+
+helion / Triton / SIMT tile DSL 可以很好表达核内 tile loop：
+
+```text
+load K/V tile
+score = dot(Q, K_tile)
+online update m / l / acc
+repeat
+finalize acc / l
+```
+
+这覆盖的是核内容量 streaming：KV tile 在同一 program / CTA / core 内被流式消费，state 是 loop-carried 本地状态。
+
+GPU split-KV / Flash-Decoding 需要跨 block combine 时，常见路径是每个 block 写出 partial state / partial output 到 global memory accum buffer，再启动独立 combine kernel 读回并归并。跨 block movement / combine 被 global memory 和 kernel boundary 承接，因此高层 tile DSL 不一定显式表达这一步。
+
+WSE 的差异是没有核间共享 GM / HBM / global workspace。local DRAM 是每核私有，不能作为所有 core 共享的 partial buffer。跨核数据只能通过：
+
+```text
+L1 -> remote L1
+NoC collective
+write_notify / on_arrive
+```
+
+完成。因此，GPU 中可以藏在 global memory + 第二个 kernel 里的 movement，在 WSE 中必须进入 DDF：
+
+| movement | 含义 | 是否跨核 | 典型用途 |
+|---|---|---:|---|
+| `stream` | 本核沿容量轴流式吃 tile | 否 | FlashAttention local KV stream |
+| `ring` | KV segment 沿 core ring 流动 | 是 | prefill / KV circulation |
+| `reduce_tree` | partial state 沿树合并 | 是 | decode KV shard state merge |
+| `allgather / broadcast / multicast` | owner-changing movement 或复制视图 | 是 | shard -> repl，Q/KV 分发 |
+
+对应 IR 规则：Spec 只给数学目标；Alg 定义 map / `reduction_state`；DDF 显式表达 movement topology；HW 决定 NoC collective、write_notify fallback 或 pack/unpack。
+
 ## 4. DeepSeek 轻量组合映射
 
 ### Case 4：DeepSeek decode 一层轻量组合映射
@@ -838,12 +933,23 @@ L1 residency / placement 假设：
 | `wq_b` q 上投影 | Case 2.2 / 3.1 | split-n matmul，输出 shard | 必要时 `cc.allgather` |
 | `wkv` 当前 token KV 投影 | Case 2.1 或本地变体 | repl 或 split-k | replica 免通信或 tiny reduce |
 | RoPE | 本地 map | local compute | 无 |
-| indexer 压缩+打分 | Case 3.2 变体 | stream + Alg-defined state | 必要时 state reduce |
+| indexer 压缩+打分 | Open Issues | data-dependent dispatch / selection | 后续 dispatch 扩展，不当作 `reduction_state` |
 | 稀疏注意力 over top blocks | Case 3.2 / 3.3 / 3.4 | `@attn_online_state` + KV shard / ring movement | `cc.reduce {state=@attn_online_state}` 或 ring movement |
 | `wo_a` / `wo_b` 输出投影 | Case 2.1 / 3.1 | split-k down projection | `cc.reduce @sum` |
 | MoE gate | 本地 map | repl router | 无或 tiny movement |
 | MoE expert FFN | Case 3.1 | up/gate split-n，down split-k | expert partial 合并一次 reduce |
 | RMSNorm / residual / HC | 本地 map / small reduce | repl@l1 | 无或本地 sum |
+
+### DeepSeek V4 realism note：HC、稀疏 attention 与 indexer
+
+前文 case 使用 FFN / FlashAttention / KV shard / Ring 说明语言机制。真实 DeepSeek V4 映射还需要注意几个现实性差异，避免把它画成朴素 dense attention。
+
+1. **HC / residual stream shape**：原始分析中 DeepSeek V4 的残差流不是普通 `[B, S, H]` 一路到底，而存在类似 `[1, 1, 4, 7168]` 的超连接 / 分组形态。画数据路径时应避免把所有激活都画成单一 dense vector。
+2. **attention 不是 dense over full S**：某些层不是对完整 128K KV 做 dense attention，而是通过压缩、索引或 top-k 机制选择部分 KV 行，例如 top-1152 一类稀疏访问模式。KV shard case 表达的是“KV ownership + state merge”的机制，不等于完整描述 DeepSeek 的所有 sparse selection。
+3. **ratio=128 与 ratio=4 层行为不同**：ratio=128 层可直接使用压缩缓存；ratio=4 层可能多 indexer / index-head 路径，从压缩块中选择更细粒度 KV。这类 indexer 更接近 data-dependent dispatch，不应伪装成普通 `reduction_state`。
+4. **WSE 256 核下 KV / compressed cache / indexer cache 不宜全复制**：这些大状态更自然沿 sequence / compressed-block 维度 shard，由此触发 Q broadcast / multicast、local state update、cross-core state merge，以及 indexer 相关的后续 dispatch 扩展。
+
+本 note 不展开完整 DeepSeek 全层走查，只提醒：真实模型映射不是朴素 dense attention，而是 sparse KV ownership、state merge 与 indexer / dispatch 扩展的组合。
 
 对应 IR 规则：DeepSeek decode 一层由基础 movement、`partial` 解析、`@attn_online_state` streaming / merge、owner-preserving local transform 和 event pipeline 组合而成；top-k block selection 与 MoE routing 是数据依赖 dispatch，本文仍列为正交开放问题，不把它们当作新的容量场景。
 
@@ -854,21 +960,23 @@ L1 residency / placement 假设：
 | `shard` 与 `partial` 区分 | 2.1, 2.2, 2.3 | 3.1 | `wq_a` / `wq_b` / `wo` |
 | `partial` 必须 reduce | 2.1, 2.3 | 3.1 | 输出投影、expert down |
 | `cc.allgather` 是 movement | 2.2, 2.3, 2.7 | 3.1 | split-n consumer demand |
-| owner-preserving shape/layout | 2.4, 2.6, 2.8 | 本地 map / norm | RoPE / local transform |
+| owner-preserving shape/layout | 2.4, 2.6, 2.8, 2.12 | 本地 map / norm | RoPE / local transform |
 | owner-changing 必须 movement | 2.5, 2.7 | 3.1 consumer demand | shard 到 repl 的派生 movement |
 | tensor broadcast 与 NoC broadcast 区分 | 2.6, 2.8 | bias / residual local map | 小权重 / bias local use |
-| `reduction_state` 属于 Alg 层 | 2.9 | 3.2, 3.3, 3.4 | sparse attention / indexer |
+| `reduction_state` 属于 Alg 层 | 2.9, 2.12 | 3.2, 3.3, 3.4, 3.5 | sparse attention state merge |
 | `@attn_online_state` 非 DDF builtin | 2.9 | 3.2, 3.3, 3.4 | sparse attention |
 | DDF `cc.reduce` vs HW `hw.noc.reduce` | 2.9 | 3.1, 3.2, 3.3 | sum reduce / attention state merge |
 | KV shard decode / per-core state merge | 2.9 | 3.3 | KV shard state merge |
 | programmable merge / runtime hook / notify fallback | 2.9, 2.10 | 3.2, 3.3 | KV shard state merge |
-| event-driven pipeline | 2.10 | 3.4 | ring / fallback movement |
-| Ring movement / slot-counter-epoch | 2.10 | 3.4 | ring movement |
-| 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.4 | 结构性 collective |
-| HW 地址规律反向约束 DDF movement 描述 | 2.11 | 3.1, 3.4 | split-n allgather / ring movement |
-| `CollectiveDescriptor` / lowerability | 2.11 | 3.1, 3.4 | split-n allgather / ring movement |
+| event-driven pipeline | 2.10 | 3.4, 3.5 | ring / fallback movement |
+| Ring movement / slot-counter-epoch | 2.10 | 3.4, 3.5 | ring movement |
+| 硬件 NoC collective 一等能力 | 2.1, 2.2, 2.7, 2.8, 2.9 | 3.1, 3.4, 3.5 | 结构性 collective |
+| HW 地址规律反向约束 DDF movement 描述 | 2.11 | 3.1, 3.4, 3.5 | split-n allgather / ring movement |
+| `CollectiveDescriptor` / 可映射性 | 2.11 | 3.1, 3.4, 3.5 | split-n allgather / ring movement |
 | `MovementPlan` | 2.5 | owner-changing transform | transpose / redistribute |
 | regular body + irregular tail | 2.11 | 3.1 consumer demand | 不整除 shard / tail fallback |
-| lowering_policy / fallback_policy | 2.11 | 3.4 ring fallback | allgather / ring / sparse movement |
+| lowering_policy / fallback_policy | 2.11 | 3.4, 3.5 ring fallback | allgather / ring / sparse movement |
+| RMSNorm 装得下仍不 opaque | 2.12 | 本地 map / norm | RMSNorm / residual |
+| DeepSeek V4 realism note | - | - | HC / sparse attention / indexer |
 
 这些示例覆盖三类容量压力：权重、中间值、输入 / KV。数据依赖 dispatch 是另一根轴，放在开放问题中处理。

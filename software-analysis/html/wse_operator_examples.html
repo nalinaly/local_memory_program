@@ -27,7 +27,7 @@
     .hero, .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
     .hero { padding: 28px; }
     .eyebrow { margin: 0 0 8px; color: var(--amber); font-weight: 800; font-size: 13px; }
-    h1 { margin: 0; font-size: clamp(30px, 5vw, 56px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
+    h1 { margin: 0; font-size: clamp(24px, 2.8vw, 36px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
     h2 { margin: 32px 0 14px; font-size: 24px; letter-spacing: 0; }
     h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: 0; }
     p { margin: 0; }
@@ -62,13 +62,13 @@
     <a href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
     <a class="active" href="wse_operator_examples.html">示例 Casebook</a>
     <a href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
-    <a href="wse_operator_examples.md">源 Markdown</a>
+    <a href="../docs/wse_operator_examples.md">源 Markdown</a>
   </nav>
 
   <main>
     <section class="hero">
       <p class="eyebrow">Examples 概要</p>
-      <h1>用 casebook 验证 owner、movement、reduction_state 与 lowerability</h1>
+      <h1>用 casebook 验证 owner、movement、reduction_state 与可映射性</h1>
       <p class="lead">示例文档不重新定义规范，而是把 IR 规则落到 matmul、shape/layout transform、FlashAttention、KV shard decode、Ring movement 和 DeepSeek decode 的组合映射上。</p>
       <div class="case-list" aria-label="case groups">
         <span class="pill">partial vs shard</span>
@@ -76,7 +76,7 @@
         <span class="pill">tensor broadcast vs NoC broadcast</span>
         <span class="pill">state reduce</span>
         <span class="pill">event / notify</span>
-        <span class="pill">collective lowerability</span>
+        <span class="pill">集合通信可映射性</span>
       </div>
     </section>
 
@@ -95,7 +95,7 @@
         <p class="muted"><code>cc.reduce</code> 是 DDF 跨核合并抽象；<code>hw.noc.reduce(op=sum)</code> 只是 HW 原生归约的一种 lowering。</p>
       </article>
       <article class="card rose">
-        <h3>Lowerability</h3>
+        <h3>可映射性</h3>
         <p class="muted">NoC 地址规律反向约束 DDF movement 描述；DDF 必须证明规则性，或显式选择 fallback。</p>
       </article>
     </section>
@@ -114,6 +114,7 @@
         <tr><td>2.9 DDF reduce / HW reduce 边界</td><td><code>@sum</code> 或 <code>@attn_online_state</code></td><td>DDF <code>cc.reduce</code> 统一表达跨核合并；HW 只对内建 op 原生硬化</td><td><code>cc.reduce @attn_online_state</code> 通常需要 programmable merge / notify fallback。</td></tr>
         <tr><td>2.10 on-arrive</td><td>多个 producer 片段异步到达</td><td>source-tagged stream、slot、counter、epoch</td><td>event-driven pipeline 不是全局 barrier。</td></tr>
         <tr><td>2.11 HW 地址规律反向约束 DDF</td><td>Alg 只给出 shard + repl consumer demand</td><td>DDF 补出 core group、slice、payload、layout、tail 和 fallback 信息</td><td><code>CollectiveDescriptor</code> 是工具，主角是 DDF movement 的可映射性。</td></tr>
+        <tr><td>2.12 RMSNorm</td><td>hidden 维即使装得下</td><td>仍表达为 map(square) + <code>reduction_state(sum_sq)</code> + finalize</td><td>装得下也不作为 opaque DDF op。</td></tr>
       </tbody>
     </table>
 
@@ -127,6 +128,7 @@
         <tr><td>FlashAttention</td><td><code>QK^T</code> 中间值</td><td><code>@attn_online_state</code>、stream update、finalize</td><td>softmax / attention 只作为 Spec reference，不作为 DDF opaque op。</td></tr>
         <tr><td>KV shard decode</td><td>KV cache ownership</td><td>local update、cross-core state merge、programmable merge / fallback</td><td>KV shard 首先是 owner / placement 问题，不等于 ring。</td></tr>
         <tr><td>Ring movement</td><td>KV segment circulation</td><td>movement topology、slot、counter、epoch、event pipeline</td><td>ring 是供数拓扑，不是新的 attention 语义或 reduction_state。</td></tr>
+        <tr><td>Movement 一等性对照</td><td>GPU / WSE partial combine 差异</td><td>helion / GPU / WSE 对照</td><td>GPU 可借 global memory + combine kernel；WSE 必须把 movement 进入 DDF。</td></tr>
       </tbody>
     </table>
 
@@ -212,10 +214,27 @@
       <tbody>
         <tr><td><code>wq_a</code> / <code>wo</code></td><td>Case 2.1 / 3.1</td><td>split-k matmul，末端 <code>cc.reduce @sum</code>。</td></tr>
         <tr><td><code>wq_b</code></td><td>Case 2.2 / 3.1</td><td>split-n 输出 shard，必要时由 consumer demand 派生 allgather。</td></tr>
-        <tr><td>稀疏注意力 / indexer</td><td>Case 3.2 / 3.3 / 3.4</td><td><code>@attn_online_state</code> + KV shard state merge 或 ring movement。</td></tr>
-        <tr><td>RoPE / RMSNorm / residual</td><td>owner-preserving local map</td><td>本地 tile compute，不引入跨核 movement。</td></tr>
+        <tr><td>稀疏注意力 over top blocks</td><td>Case 3.2 / 3.3 / 3.4</td><td><code>@attn_online_state</code> + KV shard state merge 或 ring movement。</td></tr>
+        <tr><td>indexer 压缩+打分</td><td>Open Issues</td><td>data-dependent dispatch / selection，后续扩展，不当作 <code>reduction_state</code>。</td></tr>
+        <tr><td>RoPE / RMSNorm / residual</td><td>owner-preserving local map / Case 2.12</td><td>RMSNorm 可装进 L1 时仍暴露 sum_sq state / finalize / placement 边界。</td></tr>
       </tbody>
     </table>
+
+    <h2>DeepSeek V4 realism note</h2>
+    <section class="grid">
+      <article class="card teal">
+        <h3>HC / residual shape</h3>
+        <p class="muted">真实残差流不应简化成单一路径 dense vector，示意图要保留 HC / 分组形态。</p>
+      </article>
+      <article class="card blue">
+        <h3>稀疏 attention</h3>
+        <p class="muted">KV shard case 表达 ownership + state merge 机制，不等于完整描述 sparse selection / top-1152。</p>
+      </article>
+      <article class="card amber">
+        <h3>indexer 是 dispatch</h3>
+        <p class="muted">ratio=4 等路径中的 indexer 更接近 data-dependent dispatch，不伪装成普通 reduction_state。</p>
+      </article>
+    </section>
 
     <h2>覆盖表摘要</h2>
     <section class="grid">
@@ -228,12 +247,12 @@
         <p class="muted">覆盖 owner-preserving local op、owner-changing movement、tensor broadcast 与 NoC broadcast 分离。</p>
       </article>
       <article class="card">
-        <h3>Lowering boundaries</h3>
+        <h3>可映射性边界</h3>
         <p class="muted">覆盖 DDF <code>cc.reduce</code> 与 HW <code>hw.noc.reduce</code> 边界、programmable merge、event pipeline、CollectiveDescriptor、MovementPlan 和 fallback policy。</p>
       </article>
     </section>
 
-    <p class="footer">对应源文档：<a href="wse_operator_examples.md">wse_operator_examples.md</a></p>
+    <p class="footer">对应源文档：<a href="../docs/wse_operator_examples.md">wse_operator_examples.md</a></p>
   </main>
 </body>
 </html>

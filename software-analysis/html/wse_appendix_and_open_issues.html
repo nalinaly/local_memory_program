@@ -27,7 +27,7 @@
     .hero, .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
     .hero { padding: 28px; }
     .eyebrow { margin: 0 0 8px; color: var(--rose); font-weight: 800; font-size: 13px; }
-    h1 { margin: 0; font-size: clamp(30px, 5vw, 56px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
+    h1 { margin: 0; font-size: clamp(24px, 2.8vw, 36px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
     h2 { margin: 32px 0 14px; font-size: 24px; letter-spacing: 0; }
     h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: 0; }
     p { margin: 0; }
@@ -62,7 +62,7 @@
     <a href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
     <a href="wse_operator_examples.html">示例 Casebook</a>
     <a class="active" href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
-    <a href="wse_appendix_and_open_issues.md">源 Markdown</a>
+    <a href="../docs/wse_appendix_and_open_issues.md">源 Markdown</a>
   </nav>
 
   <main>
@@ -109,11 +109,37 @@
       <tbody>
         <tr><td>CUDA / GPU</td><td>有 HBM / global memory 作为跨阶段落点</td><td>WSE 不能把 partial、workspace 和 layout transform 隐式交给 global memory。</td></tr>
         <tr><td>Ascend C</td><td>GM -> L1 / UB / LocalTensor -> compute -> GM</td><td>copy/compute pipeline 经验有参考价值，但不能覆盖跨核 NoC movement。</td></tr>
-        <tr><td>Groq</td><td>纯 SRAM、强静态数据流</td><td>WSE 需要面对 local DRAM 波动，不能只依赖 cycle-exact 编排。</td></tr>
-        <tr><td>Cerebras</td><td>宏观相近，但公开抽象不同</td><td>本文只借鉴 wafer-scale 编程压力，不假设具体硬件一致。</td></tr>
+        <tr><td>Groq</td><td>纯 SRAM、全静态调度；高层以 GroqFlow / groqit / ONNX 图编译为主</td><td>WSE 需要面对 local DRAM 波动，且目标不是只导入已支持算子图。</td></tr>
+        <tr><td>Cerebras</td><td>wafer-scale dataflow；高层 PyTorch / LazyTensor / CIRH / AOT，低层 CSL 是专家旁路</td><td>借鉴 dataflow / placement / routing 压力，但 WSE 仍需要算子级 Alg + DDF 表达。</td></tr>
         <tr><td>Voxel</td><td>远端 DRAM 可达时 mapping 是一阶杠杆</td><td>若 WSE local DRAM 严格私有，movement 与 reduction_state 成为主要杠杆。</td></tr>
       </tbody>
     </table>
+
+    <h2>外部来源按小节保留</h2>
+    <section class="grid">
+      <article class="card teal">
+        <h3>Groq 相关来源</h3>
+        <ul class="muted">
+          <li><a href="https://groq.com/lpu-architecture">Groq LPU 架构 / SRAM / 带宽 / 无 HBM</a></li>
+          <li><a href="https://github.com/groq/groqflow">GroqFlow 仓库</a> 与 <a href="https://github.com/groq/groqflow/blob/main/docs/user_guide.md">用户指南</a></li>
+          <li><a href="https://groq.com/meet-groq-compiler-solutions-for-a-symbiotic-software-hardware-ecosystem/">Groq compiler 方案介绍</a></li>
+          <li><a href="https://groq.com/groq-isca-paper-2020/">Groq TSP ISCA 2020 论文</a></li>
+        </ul>
+      </article>
+      <article class="card blue">
+        <h3>Cerebras 相关来源</h3>
+        <ul class="muted">
+          <li><a href="https://www.cerebras.ai/product-software">Cerebras CSoft 产品软件</a> 与 <a href="https://sdk.cerebras.ai/">SDK 文档</a></li>
+          <li><a href="https://www.cerebras.ai/blog/what-is-appliance-mode">Cerebras Appliance Mode</a></li>
+          <li><a href="https://www.cerebras.ai/blog/supporting-pytorch-on-the-cerebras-wafer-scale-engine">Cerebras PyTorch on WSE</a></li>
+          <li><a href="https://docs.alcf.anl.gov/ai-testbed/cerebras/csl/">Cerebras CSL 上手文档</a></li>
+        </ul>
+      </article>
+      <article class="card amber">
+        <h3>Voxel 相关来源</h3>
+        <p class="muted">Voxel 论文：arXiv:2604.26821。HTML 展示页只保留来源锚点，完整对照见附录 md。</p>
+      </article>
+    </section>
 
     <h2>CUDA / Ascend C 与 WSE 的关键差异</h2>
     <section class="grid two">
@@ -131,7 +157,7 @@
     <section class="grid two">
       <article class="card green">
         <h3>Prefill / Ring</h3>
-        <p class="muted">prefill 需要明确 ring 是 WSE 自做方案；ring verifier 要按 rounds、slot、epoch 和双缓冲检查。</p>
+        <p class="muted">prefill 不固定改写成 S1/S2-bound；应检查 S0/S1/S2 重叠后谁落在关键路径，并按 rounds、slot、epoch、双缓冲检查 ring。</p>
       </article>
       <article class="card amber">
         <h3>MoE / Dynamic dispatch</h3>
@@ -153,8 +179,8 @@
         <tr><th>问题</th><th>需要补的工作</th></tr>
       </thead>
       <tbody>
-        <tr><td>collective lowerability</td><td>明确最小合法 <code>CollectiveDescriptor</code>、irregular pattern、body + tail split、policy 默认值。</td></tr>
-        <tr><td>硬件 collective 指令集</td><td>最终指令集合确定后，回填 descriptor 最小字段集和 legality 规则。</td></tr>
+        <tr><td>集合通信可映射性</td><td>明确最小合法 <code>CollectiveDescriptor</code>、irregular pattern、body + tail split、policy 默认值。</td></tr>
+        <tr><td>硬件 collective 指令集</td><td>最终指令集合确定后，回填 descriptor 最小字段集和合法性规则。</td></tr>
         <tr><td>mesh-aware tree</td><td>将 tree / ring / allgather 拓扑选择纳入 cost model。</td></tr>
         <tr><td>source-tagged allgather</td><td>建立 source id、segment id、epoch 与 consumer drain order 规则。</td></tr>
         <tr><td>quantization 位宽</td><td>把 sub-byte 权重、packed layout、dequant fusion 放入 cost model。</td></tr>
@@ -165,7 +191,7 @@
     <section class="grid">
       <article class="card">
         <h3>先看主线</h3>
-        <p class="muted">当讨论某个新算子时，先判断它触发的是 owner mismatch、capacity streaming、partial merge、还是 lowerability 问题。</p>
+        <p class="muted">当讨论某个新算子时，先判断它触发的是 owner mismatch、capacity streaming、partial merge、还是集合通信可映射性问题。</p>
       </article>
       <article class="card">
         <h3>再查规则</h3>
@@ -177,7 +203,7 @@
       </article>
     </section>
 
-    <p class="footer">对应源文档：<a href="wse_appendix_and_open_issues.md">wse_appendix_and_open_issues.md</a></p>
+    <p class="footer">对应源文档：<a href="../docs/wse_appendix_and_open_issues.md">wse_appendix_and_open_issues.md</a></p>
   </main>
 </body>
 </html>

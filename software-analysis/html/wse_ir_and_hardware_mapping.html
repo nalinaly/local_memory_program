@@ -57,7 +57,7 @@
     }
     .hero { padding: 28px; }
     .eyebrow { margin: 0 0 8px; color: var(--blue); font-weight: 800; font-size: 13px; }
-    h1 { margin: 0; font-size: clamp(30px, 5vw, 56px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
+    h1 { margin: 0; font-size: clamp(24px, 2.8vw, 36px); line-height: 1.08; letter-spacing: 0; max-width: 980px; }
     h2 { margin: 32px 0 14px; font-size: 24px; letter-spacing: 0; }
     h3 { margin: 0 0 8px; font-size: 17px; letter-spacing: 0; }
     p { margin: 0; }
@@ -136,7 +136,7 @@
     <a class="active" href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
     <a href="wse_operator_examples.html">示例 Casebook</a>
     <a href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
-    <a href="wse_ir_and_hardware_mapping.md">源 Markdown</a>
+    <a href="../docs/wse_ir_and_hardware_mapping.md">源 Markdown</a>
   </nav>
 
   <main>
@@ -152,6 +152,19 @@
         <div class="layer"><strong>HW 硬件映射层</strong><span>tile compute、prefetch、NoC collective、runtime hook、write_notify。</span></div>
       </div>
     </section>
+
+    <h2>Alg 层动词准入判据</h2>
+    <table>
+      <thead>
+        <tr><th>类别</th><th>可以怎样进入 Alg</th><th>不能隐藏什么</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>local / tile map</td><td><code>matmul</code>、RoPE、mask、scale 等可作为本地 map 动词。</td><td>不能跨核改变 owner。</td></tr>
+        <tr><td>full-axis reduction</td><td><code>sum</code>、<code>@attn_online_state</code>、RMSNorm 平方和等注册为 <code>reduction_state</code>。</td><td>不能伪装成 opaque softmax / layernorm / rmsnorm op。</td></tr>
+        <tr><td>movement / topology</td><td>由 DDF 表达为 <code>stream</code>、ring、allgather、reduce tree、event dataflow。</td><td>不能混进 Alg 数学语义。</td></tr>
+        <tr><td>data-dependent dispatch</td><td>top-k、indexer、sparse selection 放到后续 dispatch 扩展。</td><td>不能伪装成普通 <code>reduction_state</code>。</td></tr>
+      </tbody>
+    </table>
 
     <h2>关键 IR 面</h2>
     <section class="grid">
@@ -235,7 +248,7 @@
     <section class="pipeline" aria-label="lowering decision pipeline">
       <div class="node"><strong>Descriptor / Plan</strong><br><span class="muted">CollectiveDescriptor 与 MovementPlan 提供结构化数据流描述。</span></div>
       <div class="arrow">→</div>
-      <div class="node"><strong>Verifier</strong><br><span class="muted">检查 legality：owner、semantic tier、address、event、buffer safety。</span></div>
+      <div class="node"><strong>Verifier</strong><br><span class="muted">检查合法性：owner、semantic tier、address、event、buffer safety。</span></div>
       <div class="arrow">→</div>
       <div class="node"><strong>Cost Model</strong><br><span class="muted">选择 HW collective、pack/unpack、regular tail split、write_notify fallback。</span></div>
     </section>
@@ -246,7 +259,7 @@
         <tr><th>policy</th><th>行为</th><th>失败路径</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>require_hw_collective</code></td><td>必须使用硬化 collective</td><td>HW 可映射性字段无法 resolve 或 legality 失败时报错</td></tr>
+        <tr><td><code>require_hw_collective</code></td><td>必须使用硬化 collective</td><td>HW 可映射性字段无法 resolve 或合法性失败时报错</td></tr>
         <tr><td><code>prefer_hw_collective</code></td><td>优先硬化 collective</td><td>按 fallback_policy 选择 pack/unpack、tail split 或 notify</td></tr>
         <tr><td><code>allow_fallback</code></td><td>可以直接 fallback</td><td>仍需足够信息生成合法 fallback dataflow</td></tr>
       </tbody>
@@ -293,7 +306,7 @@
       </tbody>
     </table>
 
-    <p class="footer">对应源文档：<a href="wse_ir_and_hardware_mapping.md">wse_ir_and_hardware_mapping.md</a></p>
+    <p class="footer">对应源文档：<a href="../docs/wse_ir_and_hardware_mapping.md">wse_ir_and_hardware_mapping.md</a></p>
   </main>
 </body>
 </html>

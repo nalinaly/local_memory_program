@@ -73,7 +73,7 @@
     }
     h1 {
       margin: 0;
-      font-size: clamp(30px, 5vw, 56px);
+      font-size: clamp(24px, 2.8vw, 36px);
       line-height: 1.08;
       letter-spacing: 0;
       max-width: 980px;
@@ -193,7 +193,7 @@
     <a href="wse_ir_and_hardware_mapping.html">IR / 硬件映射</a>
     <a href="wse_operator_examples.html">示例 Casebook</a>
     <a href="wse_appendix_and_open_issues.html">附录 / Open Issues</a>
-    <a href="wse_operator_language_requirements.md">源 Markdown</a>
+    <a href="../docs/wse_operator_language_requirements.md">源 Markdown</a>
   </nav>
 
   <main>
@@ -320,7 +320,7 @@
         <ul class="muted">
           <li>在 verifier 允许的策略空间内选择 placement、tile、buffer depth 和 prefetch distance。</li>
           <li>在 HW collective、pack/unpack、regular body + tail 和 <code>write_notify</code> fallback 间取舍。</li>
-          <li>判断 S0 / S1 / S2 overlap，而不是靠固定 cycle 表承诺精确时序。</li>
+          <li>判断 S0 / S1 / S2 重叠后哪条落在关键路径，而不是靠固定 cycle 表承诺精确时序。</li>
           <li>不能绕过 verifier，也不能改变 Alg 层数学语义。</li>
         </ul>
       </article>
@@ -342,7 +342,7 @@
     <section class="grid two">
       <article class="card">
         <h3>一期应覆盖</h3>
-        <p class="muted">placement、movement、<code>reduction_state</code>、event-driven pipeline、elastic prefetch、collective lowerability、verifier 与 cost model 的基础边界。</p>
+        <p class="muted">placement、movement、<code>reduction_state</code>、event-driven pipeline、elastic prefetch、集合通信可映射性、verifier 与 cost model 的基础边界。</p>
       </article>
       <article class="card">
         <h3>后续再扩展</h3>
@@ -350,7 +350,7 @@
       </article>
     </section>
 
-    <p class="footer">对应源文档：<a href="wse_operator_language_requirements.md">wse_operator_language_requirements.md</a></p>
+    <p class="footer">对应源文档：<a href="../docs/wse_operator_language_requirements.md">wse_operator_language_requirements.md</a></p>
   </main>
 </body>
 </html>
