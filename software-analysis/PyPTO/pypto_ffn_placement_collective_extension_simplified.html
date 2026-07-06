@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>基于 PyPTO Tensor Graph 的 FFN Placement 增强与 Collective 支持方案</title>
+  <style>
+    :root {
+      --bg: #f7f8fb;
+      --card: #ffffff;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --line: #e5e7eb;
+      --primary: #2563eb;
+      --primary-soft: #eff6ff;
+      --green: #059669;
+      --green-soft: #ecfdf5;
+      --orange: #d97706;
+      --orange-soft: #fffbeb;
+      --code-bg: #111827;
+      --code-text: #e5e7eb;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Microsoft YaHei", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.72;
+    }
+
+    .page {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 40px 22px 56px;
+    }
+
+    header {
+      background: linear-gradient(135deg, #1d4ed8, #2563eb 48%, #38bdf8);
+      color: white;
+      border-radius: 24px;
+      padding: 34px 36px;
+      box-shadow: 0 18px 40px rgba(37, 99, 235, 0.22);
+      margin-bottom: 28px;
+    }
+
+    header h1 {
+      margin: 0 0 14px;
+      font-size: 30px;
+      line-height: 1.32;
+      letter-spacing: -0.02em;
+    }
+
+    header p {
+      margin: 0;
+      max-width: 850px;
+      color: rgba(255, 255, 255, 0.92);
+      font-size: 16px;
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 20px;
+    }
+
+    .tag {
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.16);
+      color: white;
+      font-size: 13px;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+    }
+
+    section {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 18px;
+      padding: 24px 26px;
+      margin: 18px 0;
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.04);
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 22px;
+      line-height: 1.4;
+      letter-spacing: -0.01em;
+    }
+
+    h3 {
+      margin: 22px 0 10px;
+      font-size: 18px;
+    }
+
+    p {
+      margin: 10px 0;
+    }
+
+    .muted {
+      color: var(--muted);
+    }
+
+    .lead {
+      font-size: 17px;
+      color: #374151;
+    }
+
+    .flow {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(120px, 1fr));
+      gap: 10px;
+      align-items: stretch;
+      margin-top: 16px;
+    }
+
+    .flow-item {
+      background: var(--primary-soft);
+      border: 1px solid #bfdbfe;
+      border-radius: 14px;
+      padding: 14px 12px;
+      text-align: center;
+      font-weight: 650;
+      color: #1e40af;
+      min-height: 76px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .arrow {
+      display: none;
+    }
+
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-top: 16px;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 16px;
+      margin-top: 16px;
+    }
+
+    .mini-card {
+      border-radius: 16px;
+      padding: 18px;
+      border: 1px solid var(--line);
+      background: #fafafa;
+    }
+
+    .mini-card h3 {
+      margin-top: 0;
+    }
+
+    .blue {
+      background: var(--primary-soft);
+      border-color: #bfdbfe;
+    }
+
+    .green {
+      background: var(--green-soft);
+      border-color: #a7f3d0;
+    }
+
+    .orange {
+      background: var(--orange-soft);
+      border-color: #fed7aa;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      background: #f3f4f6;
+      padding: 2px 6px;
+      border-radius: 6px;
+      font-size: 0.95em;
+    }
+
+    pre {
+      background: var(--code-bg);
+      color: var(--code-text);
+      padding: 16px 18px;
+      border-radius: 14px;
+      overflow-x: auto;
+      font-size: 14px;
+      line-height: 1.65;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 14px;
+      font-size: 14px;
+    }
+
+    th, td {
+      border: 1px solid var(--line);
+      padding: 11px 12px;
+      vertical-align: top;
+      text-align: left;
+    }
+
+    th {
+      background: #f9fafb;
+      font-weight: 700;
+    }
+
+    ul {
+      margin: 10px 0 0 20px;
+      padding: 0;
+    }
+
+    li {
+      margin: 5px 0;
+    }
+
+    .highlight {
+      border-left: 5px solid var(--primary);
+      background: #f8fbff;
+      padding: 14px 18px;
+      border-radius: 12px;
+      margin-top: 14px;
+    }
+
+    .small {
+      font-size: 14px;
+    }
+
+    footer {
+      margin-top: 22px;
+      color: var(--muted);
+      font-size: 13px;
+      text-align: center;
+    }
+
+    @media (max-width: 860px) {
+      .flow, .grid-3, .grid-2 {
+        grid-template-columns: 1fr;
+      }
+
+      header {
+        padding: 28px 24px;
+      }
+
+      header h1 {
+        font-size: 25px;
+      }
+
+      section {
+        padding: 22px 20px;
+      }
+
+      table {
+        display: block;
+        overflow-x: auto;
+        white-space: nowrap;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <header>
+      <h1>基于 PyPTO Tensor Graph 的 FFN Placement 增强与 Collective 支持方案</h1>
+      <p>
+        本文以 FFN 为例，说明如何在 PyPTO Tensor Graph 层引入 tensor placement，
+        并由 placement 自然推导出 allgather / allreduce 两类核间通信诉求。
+      </p>
+      <div class="tag-row">
+        <span class="tag">PyPTO</span>
+        <span class="tag">Tensor Graph</span>
+        <span class="tag">FFN</span>
+        <span class="tag">Placement</span>
+        <span class="tag">PTO-ISA Collective</span>
+      </div>
+    </header>
+
+    <section>
+      <h2>1. 核心结论</h2>
+      <p class="lead">
+        PyPTO 当前已经具备 Tensor Graph 级表达基础。对于 FFN 分布式执行，
+        真正需要补强的不是新的 FFN 算子 API，而是 Tensor 层对 placement 的表达。
+      </p>
+
+      <div class="flow">
+        <div class="flow-item">Tensor 增加 placement</div>
+        <div class="flow-item">FFN 传播 placement</div>
+        <div class="flow-item">推导 shard / partial</div>
+        <div class="flow-item">内生 allgather / allreduce</div>
+        <div class="flow-item">PTO-ISA 映射到 NoC / 兜底通信</div>
+      </div>
+
+      <div class="highlight">
+        <strong>一句话：</strong>
+        FFN 中的通信不应该由用户手写，而应该从 tensor placement 与 consumer demand 中自动推导。
+      </div>
+    </section>
+
+    <section>
+      <h2>2. FFN 为什么需要 Tensor Placement</h2>
+      <p>典型 FFN / MoE expert FFN 可写成：</p>
+      <pre>u = x @ W_up
+g = x @ W_gate
+h = swiglu(u, g)
+y = h @ W_down</pre>
+
+      <p>对应 shape 为：</p>
+      <pre>x       : [B, H]
+W_up    : [H, I]
+W_gate  : [H, I]
+h       : [B, I]
+W_down  : [I, H]
+y       : [B, H]</pre>
+
+      <p>
+        在 decode 或小 batch 场景中，输入激活 <code>x</code> 通常较小，而 FFN 权重很大。
+        为了让多个 WSE core 并行执行 FFN，需要把大权重切分到不同 core 上。
+      </p>
+
+      <p>一旦切分权重，就必须回答：</p>
+      <ul>
+        <li><code>W_up / W_gate</code> 沿哪个轴切？</li>
+        <li><code>h</code> 是局部 shard，还是完整 repl？</li>
+        <li><code>W_down</code> 沿哪个轴切？</li>
+        <li><code>y</code> 是完整结果，还是 partial sum？</li>
+        <li>下游需要完整 tensor，还是可以继续消费 shard？</li>
+      </ul>
+    </section>
+
+    <section>
+      <h2>3. FFN 所需的最小 Placement 概念</h2>
+      <div class="grid-3">
+        <div class="mini-card blue">
+          <h3><code>repl</code></h3>
+          <p>每个 core / rank 都拥有完整 tensor。</p>
+          <pre>x: [B, H], repl</pre>
+        </div>
+
+        <div class="mini-card green">
+          <h3><code>shard(axis)</code></h3>
+          <p>tensor 沿某个逻辑轴切分，每个 core 拥有一个 slice。</p>
+          <pre>W_up: [H, I], shard(I)
+h:    [B, I], shard(I)</pre>
+        </div>
+
+        <div class="mini-card orange">
+          <h3><code>partial(axis, op=sum)</code></h3>
+          <p>沿被切分收缩轴产生的局部和，不是最终 dense value。</p>
+          <pre>partial_y: [B, H],
+partial(I, sum)</pre>
+        </div>
+      </div>
+
+      <div class="highlight">
+        <strong>partial 的必要性：</strong>
+        如果不定义 <code>partial(axis, op=sum)</code>，编译器就无法知道
+        <code>partial_y_local</code> 还不是最终结果，也无法从语义上推导出
+        <code>allreduce_sum</code>。
+      </div>
+    </section>
+
+    <section>
+      <h2>4. FFN Placement 传播规则</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>规则</th>
+            <th>输入 placement</th>
+            <th>输出 placement / 通信需求</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>up / gate projection</td>
+            <td><code>x: repl</code>，<code>W_up/W_gate: shard(I)</code></td>
+            <td><code>u/g: shard(I)</code></td>
+          </tr>
+          <tr>
+            <td>elementwise</td>
+            <td><code>u: shard(I)</code>，<code>g: shard(I)</code></td>
+            <td><code>h: shard(I)</code></td>
+          </tr>
+          <tr>
+            <td>down projection，split-I</td>
+            <td><code>h: shard(I)</code>，<code>W_down: shard(I)</code></td>
+            <td><code>partial_y: partial(I, sum)</code></td>
+          </tr>
+          <tr>
+            <td>shard 被完整 consumer 使用</td>
+            <td><code>h: shard(I)</code></td>
+            <td><code>allgather(h) -> h_full: repl</code></td>
+          </tr>
+          <tr>
+            <td>partial 被完整 consumer 使用</td>
+            <td><code>partial_y: partial(I, sum)</code></td>
+            <td><code>allreduce_sum(partial_y) -> y: repl</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>5. 路径一：AllReduce FFN</h2>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h3>Placement</h3>
+          <pre>x       : [B, H], repl
+
+W_up    : [H, I], shard(I)
+W_gate  : [H, I], shard(I)
+
+u, g, h : [B, I], shard(I)
+
+W_down  : [I, H], shard(I)
+
+partial_y : [B, H], partial(I, sum)
+y         : [B, H], repl</pre>
+        </div>
+
+        <div class="mini-card">
+          <h3>本地计算与通信</h3>
+          <pre>u_local = x @ W_up_local
+g_local = x @ W_gate_local
+h_local = swiglu(u_local, g_local)
+
+partial_y_local = h_local @ W_down_local
+
+y = allreduce_sum(partial_y_local)</pre>
+        </div>
+      </div>
+
+      <p>
+        这里每个 core 都产生同 shape 的 <code>[B,H]</code> 部分和。
+        最终输出需要对所有 core 的部分和求和，因此通信是 <code>allreduce_sum</code>。
+      </p>
+    </section>
+
+    <section>
+      <h2>6. 路径二：AllGather FFN</h2>
+
+      <div class="grid-2">
+        <div class="mini-card">
+          <h3>Placement</h3>
+          <pre>x       : [B, H], repl
+
+W_up    : [H, I], shard(I)
+W_gate  : [H, I], shard(I)
+
+u, g, h : [B, I], shard(I)
+
+h_full  : [B, I], repl
+
+W_down  : [I, H], shard(H)
+
+y_shard : [B, H], shard(H)</pre>
+        </div>
+
+        <div class="mini-card">
+          <h3>本地计算与通信</h3>
+          <pre>u_local = x @ W_up_local
+g_local = x @ W_gate_local
+h_local = swiglu(u_local, g_local)
+
+h_full = allgather(h_local, axis=I)
+
+y_local = h_full @ W_down_local</pre>
+        </div>
+      </div>
+
+      <p>
+        这里 <code>h</code> 沿 intermediate 轴切分，而每个输出 shard 的 down projection
+        需要完整 <code>h</code>，因此要先执行 <code>allgather</code>。
+      </p>
+    </section>
+
+    <section>
+      <h2>7. AllReduce 与 AllGather 路径对比</h2>
+
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>AllReduce 路径</th>
+            <th>AllGather 路径</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>W_up / W_gate</td>
+            <td><code>shard(I)</code></td>
+            <td><code>shard(I)</code></td>
+          </tr>
+          <tr>
+            <td>h placement</td>
+            <td><code>shard(I)</code></td>
+            <td><code>shard(I)</code></td>
+          </tr>
+          <tr>
+            <td>W_down placement</td>
+            <td><code>shard(I)</code></td>
+            <td><code>shard(H)</code></td>
+          </tr>
+          <tr>
+            <td>down projection 输出</td>
+            <td><code>partial_y: [B,H]</code></td>
+            <td><code>y_shard: [B,H/P]</code></td>
+          </tr>
+          <tr>
+            <td>核心通信</td>
+            <td><code>allreduce_sum(partial_y)</code></td>
+            <td><code>allgather(h)</code></td>
+          </tr>
+          <tr>
+            <td>典型代价</td>
+            <td>通信 payload 为 <code>[B,H]</code></td>
+            <td>通信 payload 为 <code>[B,I]</code>，通常 <code>I &gt; H</code></td>
+          </tr>
+          <tr>
+            <td>适用倾向</td>
+            <td>输出需要 repl；经典 row-parallel down</td>
+            <td>下游可接受 H shard，或特殊 layout / pipeline 场景</td>
+          </tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>8. PTO-ISA 对 Collective 的支持诉求</h2>
+
+      <p>
+        对 FFN placement 增强而言，PTO-ISA 只需要优先明确两类 collective 语义：
+      </p>
+
+      <div class="grid-2">
+        <div class="mini-card blue">
+          <h3>AllGather</h3>
+          <p>表达 <code>shard -> repl</code>。</p>
+          <pre>h:      [B,I], shard(I)
+h_full: [B,I], repl
+
+h_full = allgather(h)</pre>
+          <p class="small">
+            优先映射到 WSE NoC broadcast / multicast；不满足硬件条件时，
+            回退到 load-store / point-to-point 搬运。
+          </p>
+        </div>
+
+        <div class="mini-card orange">
+          <h3>AllReduce</h3>
+          <p>表达 <code>partial(sum) -> repl</code>。</p>
+          <pre>partial_y: [B,H], partial(I, sum)
+y:         [B,H], repl
+
+y = allreduce_sum(partial_y)</pre>
+          <p class="small">
+            优先映射到 WSE NoC reduce / allreduce；不满足硬件条件时，
+            回退到 load-store / point-to-point + 本地累加。
+          </p>
+        </div>
+      </div>
+
+      <div class="highlight">
+        <strong>关键原则：</strong>
+        PyPTO 层只表达 <code>allgather</code> 与 <code>allreduce_sum</code> 的语义；
+        具体使用硬件 NoC collective 还是 load-store 兜底，由 PTO-ISA lowering / WSE backend 决定。
+      </div>
+    </section>
+
+    <section>
+      <h2>9. 最终结论</h2>
+
+      <p>
+        基于当前 PyPTO Tensor Graph 能力，只面向 FFN 场景，最小增量扩展路径是：
+      </p>
+
+      <pre>给 PyPTO Tensor 增加 placement；
+让 FFN matmul / elementwise 传播 placement；
+让通信从 placement 和 consumer demand 中自动内生；
+最终把 allgather / allreduce_sum 作为 PTO-ISA 层的第一类 collective 语义。</pre>
+
+      <p>两条典型路径是：</p>
+
+      <pre>AllReduce 路径：
+  W_up / W_gate split I
+  h shard I
+  W_down split I
+  y partial sum
+  allreduce_sum -> y repl
+
+AllGather 路径：
+  W_up / W_gate split I
+  h shard I
+  allgather h -> h repl
+  W_down split H
+  y shard H
+  optional allgather y -> y repl</pre>
+
+      <p>
+        因此，PyPTO 的关键增强是 placement metadata；
+        PTO-ISA / WSE backend 的关键增强是 allgather / allreduce_sum 的 collective 语义，
+        以及硬件 NoC 加速和 load-store 兜底之间的统一 lowering。
+      </p>
+    </section>
+
+    <footer>
+      基于 pypto_ffn_placement_collective_extension_v3.md 简化生成
+    </footer>
+  </main>
+</body>
+</html>
